@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The loop is the engine — Inference Engines from Scratch, Part 1</title>
+<meta name="description" content="A 360M model on an L4 spends 95% of every decode step waiting for Python. Part 1 of a measured series on how LLM inference engines actually work.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 1</p>
+<h1>The loop is the engine</h1>
+<p class="standfirst">A 360M-parameter model on an L4 spends about 95% of every decode step doing nothing but waiting for Python. Here is how I measured it, and why it changes what “optimising inference” means.</p>
+<p class="byline">Part 1 of a series. Every claim here comes from a script you can run on one GPU in about two minutes.</p>
+
+<p>Everyone building with LLMs eventually installs vLLM, sets three flags, and moves on. That is the right call — it is what vLLM is for. But the day the latency graph goes wrong, three flags are not enough, and “it’s slow” is not a diagnosis.</p>
+<p>So I went back to zero and rebuilt the ideas inside a serving engine one at a time, measuring each on a single NVIDIA L4. This series is that walk. It starts with the smallest possible question: what actually happens when a model generates a sentence?</p>
+
+<h2>Two objects, not one</h2>
+<p>People say “run the model”. An engine engineer says something more precise: there are two separate things.</p>
+<ul>
+  <li><strong>The model</strong> is a pure function. Token ids go in, a score for every possible next token comes out. It has no idea it is inside a conversation.</li>
+  <li><strong>The engine</strong> is the loop around that function. It decides what to feed in, keeps the state between calls, picks the next token, and decides when to stop.</li>
+</ul>
+<p>vLLM, SGLang and TensorRT-LLM are all engines. None of them changes the model. They change the loop — and nearly everything you will meet later in this series (KV cache, batching, paging, speculation) is a change to the loop.</p>
+
+<figure>
+<svg viewBox="0 0 680 190" role="img" aria-label="The engine loop around the model function">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <rect x="10" y="20" width="660" height="150" rx="10" fill="none" stroke="var(--cache)" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="26" y="44" fill="var(--cache)" font-size="14" font-weight="600">engine (the loop)</text>
+  <rect x="60" y="78" width="110" height="52" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+  <text x="115" y="100" text-anchor="middle" font-size="13" fill="var(--ink)">tokens so far</text>
+  <text x="115" y="118" text-anchor="middle" font-size="12" fill="var(--ink2)">[the, cat, sat]</text>
+  <path d="M170 104 L250 104" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#a)"/>
+  <rect x="252" y="66" width="150" height="76" rx="8" fill="var(--model-soft)" stroke="var(--model)" stroke-width="2"/>
+  <text x="327" y="98" text-anchor="middle" font-size="15" font-weight="600" fill="var(--model)">model</text>
+  <text x="327" y="118" text-anchor="middle" font-size="12" fill="var(--model)">f(ids) → scores</text>
+  <path d="M402 104 L480 104" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#a)"/>
+  <rect x="482" y="78" width="110" height="52" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+  <text x="537" y="100" text-anchor="middle" font-size="13" fill="var(--ink)">pick one</text>
+  <text x="537" y="118" text-anchor="middle" font-size="12" fill="var(--ink2)">argmax → “on”</text>
+  <path d="M537 130 L537 155 L115 155 L115 132" fill="none" stroke="var(--cache)" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="326" y="150" text-anchor="middle" font-size="12" fill="var(--cache)">append, go again</text>
+</svg>
+<figcaption>One trip round the loop produces one token. A 128-token answer is 128 trips.</figcaption>
+</figure>
+
+<h2>The naive loop, and its hidden triangle</h2>
+<p>The simplest engine feeds the <em>whole</em> sequence into the model every trip. Trip 1 sees 32 tokens, trip 2 sees 33, trip 3 sees 34. The model has no memory of its own, so it re-reads everything it already read.</p>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="Naive loop: each step feeds all tokens, forming a triangle of repeated work">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">tokens fed into the model, per trip</text>
+  <g font-size="12" fill="var(--ink2)">
+    <text x="10" y="52">trip 1</text><text x="10" y="82">trip 2</text><text x="10" y="112">trip 3</text><text x="10" y="142">trip 4</text><text x="10" y="172">trip 5</text>
+  </g>
+  <g stroke="var(--paper)" stroke-width="1">
+    <rect x="70" y="38" width="200" height="20" fill="var(--waste)" opacity=".35"/>
+    <rect x="70" y="68" width="200" height="20" fill="var(--waste)" opacity=".35"/><rect x="270" y="68" width="40" height="20" fill="var(--waste)" opacity=".35"/>
+    <rect x="70" y="98" width="240" height="20" fill="var(--waste)" opacity=".35"/><rect x="310" y="98" width="40" height="20" fill="var(--waste)" opacity=".35"/>
+    <rect x="70" y="128" width="280" height="20" fill="var(--waste)" opacity=".35"/><rect x="350" y="128" width="40" height="20" fill="var(--waste)" opacity=".35"/>
+    <rect x="70" y="158" width="320" height="20" fill="var(--waste)" opacity=".35"/><rect x="390" y="158" width="40" height="20" fill="var(--waste)" opacity=".35"/>
+  </g>
+  <g stroke="var(--model)" stroke-width="2" fill="var(--model-soft)">
+    <rect x="70" y="38" width="200" height="20"/>
+    <rect x="270" y="68" width="40" height="20"/>
+    <rect x="310" y="98" width="40" height="20"/>
+    <rect x="350" y="128" width="40" height="20"/>
+    <rect x="390" y="158" width="40" height="20"/>
+  </g>
+  <text x="170" y="52" text-anchor="middle" font-size="12" fill="var(--model)">prompt (32 tokens)</text>
+  <text x="480" y="52" font-size="13" fill="var(--model)">new this trip</text>
+  <text x="480" y="112" font-size="13" fill="var(--waste)">re-read: already</text>
+  <text x="480" y="128" font-size="13" fill="var(--waste)">computed last trip</text>
+  <text x="70" y="212" font-size="13" fill="var(--ink2)">Total work for N new tokens ≈ N × prompt + N²/2. The red area is pure repetition.</text>
+</svg>
+<figcaption>Per-trip cost grows with the sequence length. That red triangle is the waste every engine exists to remove.</figcaption>
+</figure>
+
+<h2>The cached loop</h2>
+<p>Inside the model, each layer turns every token into a key and a value — the K and V of attention. For a given token those never change, because causal attention means a token’s K/V depend only on itself and the tokens before it. So the engine keeps them in a box, the <strong>KV cache</strong>, and on every later trip feeds only the one new token plus the box.</p>
+<p>Two phases appear, and every engine talks in these two words:</p>
+<ul>
+  <li><strong>Prefill</strong> — the first trip. The whole prompt goes in at once. Fills the box.</li>
+  <li><strong>Decode</strong> — every later trip. One token in, one token out, box grows by one.</li>
+</ul>
+<p>Worth being precise about a common confusion: prefill is not a special operation. It is just the first forward pass, performed by an engine that chooses to <em>keep</em> the K/V instead of discarding them. Take the cache away and the word disappears.</p>
+
+<figure>
+<svg viewBox="0 0 680 200" role="img" aria-label="Cached loop: one prefill then one-token decode steps">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">tokens fed into the model, per trip (with cache)</text>
+  <g font-size="12" fill="var(--ink2)">
+    <text x="10" y="52">prefill</text><text x="10" y="82">decode 1</text><text x="10" y="112">decode 2</text><text x="10" y="142">decode 3</text>
+  </g>
+  <rect x="70" y="38" width="200" height="20" fill="var(--model-soft)" stroke="var(--model)" stroke-width="2"/>
+  <text x="170" y="52" text-anchor="middle" font-size="12" fill="var(--model)">prompt (32 tokens)</text>
+  <g stroke="var(--model)" stroke-width="2" fill="var(--model-soft)">
+    <rect x="70" y="68" width="40" height="20"/><rect x="70" y="98" width="40" height="20"/><rect x="70" y="128" width="40" height="20"/>
+  </g>
+  <g stroke="var(--cache)" stroke-width="2" fill="var(--cache-soft)" stroke-dasharray="4 3">
+    <rect x="120" y="68" width="200" height="20"/><rect x="120" y="98" width="240" height="20"/><rect x="120" y="128" width="280" height="20"/>
+  </g>
+  <text x="440" y="82" font-size="13" fill="var(--cache)">← KV cache, read not recomputed</text>
+  <text x="70" y="182" font-size="13" fill="var(--ink2)">Compute per decode trip is roughly constant. Only the cache read grows with length.</text>
+</svg>
+<figcaption>Blue is what the model computes. Amber is state the engine carries between trips.</figcaption>
+</figure>
+
+<div class="key"><p><strong>The core idea:</strong> the engine owns the state between trips. The KV cache is not a trick inside the model — it is the engine’s memory. Paged attention, prefix caching and disaggregated serving are all arguments about where that memory lives and who may use it.</p></div>
+
+<h2>The experiment</h2>
+<p>Theory is cheap. Here is the test: write both loops by hand — no <code>model.generate()</code> — and time every trip.</p>
+<table>
+<tr><th style="width:140px">Setup</th><th></th></tr>
+<tr><td>Model</td><td><code>HuggingFaceTB/SmolLM2-360M-Instruct</code>, fp16</td></tr>
+<tr><td>GPU</td><td>one NVIDIA L4 (24 GB, 300 GB/s, ~120 fp16 TFLOPS peak)</td></tr>
+<tr><td>Prompt</td><td>20 tokens</td></tr>
+<tr><td>Generate</td><td>128 tokens, greedy, both loops</td></tr>
+</table>
+
+<p>Loop A, naive — the whole sequence every trip:</p>
+<pre>seq = prompt_ids
+for trip in range(128):
+    logits = model(seq, use_cache=False).logits   # full pass over ALL of seq
+    nxt = logits[0, -1].argmax()
+    seq = torch.cat([seq, nxt.view(1, 1)], dim=1)</pre>
+
+<p>Loop B, cached — prefill once, then one token at a time:</p>
+<pre>out = model(prompt_ids, use_cache=True)          # prefill
+kv, nxt = out.past_key_values, out.logits[0, -1].argmax()
+for trip in range(127):
+    out = model(nxt.view(1, 1), past_key_values=kv, use_cache=True)   # decode
+    kv, nxt = out.past_key_values, out.logits[0, -1].argmax()</pre>
+
+<p>Time each trip with <code>torch.cuda.synchronize()</code> on both sides, warm up first, and assert both loops produce identical tokens.</p>
+<p>Before reading on: what do you expect? Loop A does up to seven times the token-work of loop B by the final trip. A reasonable prediction is that A climbs steadily and B stays flat.</p>
+
+<h2>What actually happened</h2>
+<table>
+<tr><th></th><th>trip 1</th><th>trip 128</th><th>shape</th></tr>
+<tr><td>naive</td><td>83.9 ms</td><td>37.7 ms</td><td>flat</td></tr>
+<tr><td>cached</td><td>40.6 ms (prefill)</td><td>36.7 ms</td><td>flat</td></tr>
+<tr><td>tokens</td><td colspan="3">identical, 128 / 128</td></tr>
+</table>
+<p>Both loops sat at roughly 37 ms per trip. The cache — the central idea of the whole field — bought about 1 ms, or 3%.</p>
+<p>That is not a refutation. It is the actual lesson.</p>
+
+<h2>Where the time went</h2>
+<p>Put numbers on the two halves of a trip. A forward pass costs about 2 × parameters × tokens FLOPs. At trip 128, loop A feeds 147 tokens:</p>
+<pre>2 × 360M × 147  ≈ 106 GFLOP  ÷ ~60 TFLOP/s  ≈  2 ms of GPU maths</pre>
+<p>Two milliseconds, out of 37. So what is the other 35?</p>
+<p>It is the CPU. SmolLM2 has 32 transformer layers, and each layer issues roughly a dozen CUDA kernels — about 400 launches per forward pass. In HuggingFace’s eager execution path, Python issues them one at a time, taking around 0.09 ms each. The GPU finishes each kernel almost instantly and then waits to be told what to do next.</p>
+
+<figure>
+<svg viewBox="0 0 680 150" role="img" aria-label="Timeline: CPU busy the whole trip, GPU busy in tiny bursts">
+  <text x="10" y="22" font-size="13" fill="var(--ink2)">one trip ≈ 37 ms</text>
+  <text x="10" y="58" font-size="13" fill="var(--ink)">CPU</text>
+  <text x="10" y="108" font-size="13" fill="var(--ink)">GPU</text>
+  <g fill="var(--waste)" opacity=".7">
+    <rect x="60" y="44" width="18" height="18"/><rect x="80" y="44" width="18" height="18"/><rect x="100" y="44" width="18" height="18"/><rect x="120" y="44" width="18" height="18"/><rect x="140" y="44" width="18" height="18"/><rect x="160" y="44" width="18" height="18"/><rect x="180" y="44" width="18" height="18"/><rect x="200" y="44" width="18" height="18"/><rect x="220" y="44" width="18" height="18"/><rect x="240" y="44" width="18" height="18"/><rect x="260" y="44" width="18" height="18"/><rect x="280" y="44" width="18" height="18"/><rect x="300" y="44" width="18" height="18"/><rect x="320" y="44" width="18" height="18"/><rect x="340" y="44" width="18" height="18"/><rect x="360" y="44" width="18" height="18"/><rect x="380" y="44" width="18" height="18"/><rect x="400" y="44" width="18" height="18"/><rect x="420" y="44" width="18" height="18"/><rect x="440" y="44" width="18" height="18"/><rect x="460" y="44" width="18" height="18"/><rect x="480" y="44" width="18" height="18"/><rect x="500" y="44" width="18" height="18"/><rect x="520" y="44" width="18" height="18"/><rect x="540" y="44" width="18" height="18"/><rect x="560" y="44" width="18" height="18"/><rect x="580" y="44" width="18" height="18"/><rect x="600" y="44" width="18" height="18"/><rect x="620" y="44" width="18" height="18"/><rect x="640" y="44" width="18" height="18"/>
+  </g>
+  <text x="60" y="80" font-size="12" fill="var(--waste)">issuing kernel launches, layer after layer — busy the entire trip</text>
+  <g fill="var(--model)">
+    <rect x="76" y="94" width="3" height="18"/><rect x="96" y="94" width="3" height="18"/><rect x="116" y="94" width="3" height="18"/><rect x="136" y="94" width="3" height="18"/><rect x="156" y="94" width="3" height="18"/><rect x="176" y="94" width="3" height="18"/><rect x="196" y="94" width="3" height="18"/><rect x="216" y="94" width="3" height="18"/><rect x="236" y="94" width="3" height="18"/><rect x="256" y="94" width="3" height="18"/><rect x="276" y="94" width="3" height="18"/><rect x="296" y="94" width="3" height="18"/><rect x="316" y="94" width="3" height="18"/><rect x="336" y="94" width="3" height="18"/><rect x="356" y="94" width="3" height="18"/><rect x="376" y="94" width="3" height="18"/><rect x="396" y="94" width="3" height="18"/><rect x="416" y="94" width="3" height="18"/><rect x="436" y="94" width="3" height="18"/><rect x="456" y="94" width="3" height="18"/><rect x="476" y="94" width="3" height="18"/><rect x="496" y="94" width="3" height="18"/><rect x="516" y="94" width="3" height="18"/><rect x="536" y="94" width="3" height="18"/><rect x="556" y="94" width="3" height="18"/><rect x="576" y="94" width="3" height="18"/><rect x="596" y="94" width="3" height="18"/><rect x="616" y="94" width="3" height="18"/><rect x="636" y="94" width="3" height="18"/><rect x="656" y="94" width="3" height="18"/>
+  </g>
+  <text x="60" y="132" font-size="12" fill="var(--model)">tiny bursts of real maths, idle in between — ~2 ms of work spread over 37 ms</text>
+</svg>
+<figcaption>Trip time equals CPU time. The GPU is waiting about 95% of the trip. This state is called <strong>overhead-bound</strong>, or launch-bound.</figcaption>
+</figure>
+
+<p>Now the results read themselves:</p>
+<ul>
+  <li><strong>Why both loops are flat at 37 ms.</strong> That is the CPU’s time, and it does not depend on how many tokens are in the batch. Adding 128 tokens of work costs the GPU about 1 ms — still hidden inside the CPU’s 37.</li>
+  <li><strong>Why prefill (40.6 ms) exceeds decode (36.7 ms) by ~4 ms.</strong> That difference is the GPU showing through: 20 tokens cost more to compute than 1. It is the only place in this run where the hardware’s real cost is visible.</li>
+  <li><strong>Why naive trip 1 was 84 ms.</strong> First-run allocation on a code path that had not been warmed. An artifact, not an effect.</li>
+  <li><strong>Why the output ran past the end.</strong> The model emitted its end token and kept going, inventing a new conversation. The model has no concept of “finished” — deciding to stop is the engine’s job, and this loop has no stop rule.</li>
+</ul>
+
+<div class="key"><p><strong>The lesson:</strong> a timing number means nothing until you know which worker you are waiting on — the CPU issuing work (overhead-bound), the GPU computing (compute-bound), or the GPU reading memory (memory-bound). The triangle in the naive loop is real; it was simply too thin to see under 35 ms of Python.</p></div>
+
+<h2>The arithmetic worth memorising</h2>
+<p>Three formulas cover almost every question in this series. For SmolLM2-360M on an L4:</p>
+<pre>trip time   = overhead + max(compute, memory)
+
+compute     = 2 × params × tokens_in_trip ÷ TFLOPS
+memory      = (weights + KV so far) ÷ bandwidth
+KV / token  = 2 × layers × kv_heads × head_dim × bytes
+            = 2 × 32 × 5 × 64 × 2 B  =  40 KB</pre>
+<p>Derived once, reused constantly:</p>
+<table>
+<tr><th>quantity</th><th>value</th></tr>
+<tr><td>weights in memory (360M × 2 B)</td><td>720 MB</td></tr>
+<tr><td>time to read the weights once</td><td>2.4 ms</td></tr>
+<tr><td>KV cache per token</td><td>40 KB</td></tr>
+<tr><td>tokens of cache that fit in 20 GB</td><td>~500,000</td></tr>
+<tr><td>compute/memory crossover (TFLOPS ÷ bandwidth)</td><td>~400 tokens per trip</td></tr>
+</table>
+<p>Two sanity checks against the measurements. Prefill of 20 tokens: compute 0.12 ms, memory 2.4 ms, so memory wins → 35 + 2.4 ≈ 37 ms, and 40.6 was measured. Prefill of 4,000 tokens: compute 24 ms, memory 2.4 ms, so compute wins → ~59 ms, and the regime has flipped. That flip is what the crossover number predicts.</p>
+<p>One more threshold worth carrying: 720 MB of weights ÷ 40 KB per token ≈ <strong>18,000 tokens</strong>. Past that much context — summed across every request in flight — reading the KV cache costs more than reading the model itself. Below it, the model dominates and you optimise compute. Above it, the cache dominates and you optimise memory. For a frontier model with a very large context window, you are always above it, which is why a modern serving engine is really a cache manager with a model attached.</p>
+
+<h2>What this changes</h2>
+<p>Three things follow from one flat line on a graph.</p>
+<p><strong>Small models on fast GPUs are overhead-bound.</strong> Launch cost is per-kernel and CPU-side, so it scales with layer count, not model size. Llama-8B has the same ~32 layers and therefore the same ~35 ms of Python — but ~55 ms of GPU work per trip, which hides it. A 360M model has 2 ms, so the Python is everything. If you benchmark a small model in eager mode, you are benchmarking Python.</p>
+<p><strong>“Green dashboard, low throughput” has a specific cause.</strong> If the queue is empty, the KV cache is half used, nothing is being preempted, and throughput is still poor — no scheduler knob will help. The bottleneck is inside the trip, not around it. In vLLM the first thing to check is whether CUDA graphs are disabled (<code>enforce_eager=True</code>, often left on from debugging). Later in this series I remove that 35 ms and the same trip drops to 6.85 ms.</p>
+<p><strong>The cache earns its keep for a different reason than you’d think.</strong> At short contexts it saves little time. What it really buys is the ability to serve many users at once from one model read — which is where the next part begins.</p>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 2 — The second user.</strong> A second request arrives while the first is mid-answer. The naive answer is to make it wait. The better answer costs almost nothing: one decode trip serving 32 users measured 42.7 ms against 42.0 ms for a single user — 28× the throughput for a 2% longer trip. Why batching is nearly free, and where it stops being free.</p>
+<p class="small">The scripts for this part are short enough to read in full and run on any single GPU. Comments and corrections welcome — several of the numbers above surprised me, and the useful thing about publishing measurements is that someone can check them.</p>
+</div>
+
+</main>
+</body>
+</html>
