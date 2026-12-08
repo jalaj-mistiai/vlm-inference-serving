@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The second user — Inference Engines from Scratch, Part 2</title>
+<meta name="description" content="One decode trip serving 32 users cost 42.7 ms against 42.0 ms for two. Why batching is almost free in LLM inference, where it stops being free, and the two wastes it leaves behind. Part 2 of a measured series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 2</p>
+<h1>The second user</h1>
+<p class="standfirst">A second request arrives while the first is mid-answer. The obvious engine makes it wait. The better engine serves both in the same trip, and the trip costs almost the same: 42.0 ms for two users, 42.7 ms for thirty-two. Here is why, and where it stops being true.</p>
+<p class="byline">Part 2 of a series. <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">Part 1</a> built the loop and found that a 360M model on an L4 spends 95% of every decode trip waiting for Python. Same model, same GPU, same hand-written loop here.</p>
+
+<p>Part 1 ended with a single flat line: 37 ms per decode trip, almost all of it CPU time issuing kernel launches, the GPU idle in between. That is a bad place for one user to be. It turns out to be a very good place for thirty-two.</p>
+
+<h2>The obvious engine, and the problem with it</h2>
+<p>The loop from Part 1 serves one user. Suppose a second user arrives at trip 10 of a 128-token answer. The only thing the loop knows how to do is finish — so user 2 waits for 118 trips while the GPU does 2 ms of work per 37 ms trip.</p>
+
+<figure>
+<svg viewBox="0 0 680 210" role="img" aria-label="Sequential serving versus batched serving timelines">
+  <text x="10" y="20" font-size="13" fill="var(--ink2)">one at a time</text>
+  <text x="10" y="54" font-size="13" fill="var(--ink)">user 1</text>
+  <rect x="70" y="40" width="280" height="20" rx="4" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <text x="210" y="54" text-anchor="middle" font-size="12" fill="var(--model)">128 trips</text>
+  <text x="10" y="84" font-size="13" fill="var(--ink)">user 2</text>
+  <rect x="92" y="70" width="258" height="20" rx="4" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="221" y="84" text-anchor="middle" font-size="12" fill="var(--waste)">waiting…</text>
+  <rect x="350" y="70" width="280" height="20" rx="4" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+  <text x="490" y="84" text-anchor="middle" font-size="12" fill="var(--u2)">128 trips</text>
+  <text x="10" y="130" font-size="13" fill="var(--ink2)">batched</text>
+  <text x="10" y="164" font-size="13" fill="var(--ink)">user 1</text>
+  <rect x="70" y="150" width="290" height="20" rx="4" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <text x="215" y="164" text-anchor="middle" font-size="12" fill="var(--model)">128 trips</text>
+  <text x="10" y="194" font-size="13" fill="var(--ink)">user 2</text>
+  <rect x="92" y="180" width="290" height="20" rx="4" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+  <text x="237" y="194" text-anchor="middle" font-size="12" fill="var(--u2)">128 trips, same trips</text>
+  <text x="420" y="190" font-size="13" fill="var(--ink2)">← user 2 done ~2× sooner</text>
+</svg>
+<figcaption>Batched: every trip carries both users. If the trip costs about the same, user 2 does not pay for user 1.</figcaption>
+</figure>
+
+<h2>The change: one row per user</h2>
+<p>The model's input in Part 1 was a <code>[1, T]</code> tensor: one row of token ids. Make it <code>[B, T]</code>, one row per user. The model treats rows as independent — nothing inside it changes. The engine does the stacking, and two problems appear at once: prompts have different lengths, and the model needs to know which cells are real.</p>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="Batch tensor with left padding and attention mask">
+  <text x="10" y="20" font-size="13" fill="var(--ink2)">input_ids [B=3, T=8], left-padded</text>
+  <g font-size="12">
+    <text x="10" y="56" fill="var(--ink)">user 1</text>
+    <text x="10" y="92" fill="var(--ink)">user 2</text>
+    <text x="10" y="128" fill="var(--ink)">user 3</text>
+  </g>
+  <g stroke="var(--line)" stroke-width="1">
+    <rect x="70" y="40" width="40" height="28" fill="var(--waste-soft)"/><rect x="112" y="40" width="40" height="28" fill="var(--waste-soft)"/><rect x="154" y="40" width="40" height="28" fill="var(--waste-soft)"/>
+    <rect x="196" y="40" width="40" height="28" fill="var(--model-soft)"/><rect x="238" y="40" width="40" height="28" fill="var(--model-soft)"/><rect x="280" y="40" width="40" height="28" fill="var(--model-soft)"/><rect x="322" y="40" width="40" height="28" fill="var(--model-soft)"/><rect x="364" y="40" width="40" height="28" fill="var(--model-soft)"/>
+    <rect x="70" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="112" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="154" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="196" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="238" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="280" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="322" y="76" width="40" height="28" fill="var(--u2-soft)"/><rect x="364" y="76" width="40" height="28" fill="var(--u2-soft)"/>
+    <rect x="70" y="112" width="40" height="28" fill="var(--waste-soft)"/><rect x="112" y="112" width="40" height="28" fill="var(--waste-soft)"/><rect x="154" y="112" width="40" height="28" fill="var(--waste-soft)"/><rect x="196" y="112" width="40" height="28" fill="var(--waste-soft)"/><rect x="238" y="112" width="40" height="28" fill="var(--waste-soft)"/>
+    <rect x="280" y="112" width="40" height="28" fill="var(--cache-soft)"/><rect x="322" y="112" width="40" height="28" fill="var(--cache-soft)"/><rect x="364" y="112" width="40" height="28" fill="var(--cache-soft)"/>
+  </g>
+  <g font-size="11" fill="var(--waste)" text-anchor="middle">
+    <text x="90" y="58">pad</text><text x="132" y="58">pad</text><text x="174" y="58">pad</text>
+    <text x="90" y="130">pad</text><text x="132" y="130">pad</text><text x="174" y="130">pad</text><text x="216" y="130">pad</text><text x="258" y="130">pad</text>
+  </g>
+  <rect x="404" y="40" width="40" height="100" rx="4" fill="var(--paper)" stroke="var(--cache)" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="424" y="94" text-anchor="middle" font-size="11" fill="var(--cache)">next</text>
+  <text x="460" y="58" font-size="12" fill="var(--ink2)">new tokens land here,</text>
+  <text x="460" y="74" font-size="12" fill="var(--ink2)">all rows, same column</text>
+  <text x="10" y="178" font-size="13" fill="var(--ink2)">attention_mask [B, T]: 0 for pad, 1 for real — attention ignores the 0s</text>
+  <text x="10" y="200" font-size="13" fill="var(--ink2)">position_ids: counted from the first real token, so user 3 starts at 0, not 5</text>
+</svg>
+<figcaption>Pad on the left, not the right: then every row's last real token sits in the same column, and the next token appends cleanly for all rows at once. The mask tells attention which cells to skip; the position ids stop the padding from shifting each row's sense of "where am I".</figcaption>
+</figure>
+
+<p>Three lines of engine code carry all of that:</p>
+<pre>tok.padding_side = "left"
+enc = tok(prompts, return_tensors="pt", padding=True)        # ids [B,T], mask [B,T]
+pos = (enc.attention_mask.cumsum(-1) - 1).clamp(min=0)       # position_ids
+
+out = model(enc.input_ids, attention_mask=enc.attention_mask,
+            position_ids=pos, use_cache=True)                 # prefill, all rows
+nxt = out.logits[:, -1].argmax(-1)                           # B next tokens</pre>
+<p>Each decode trip then feeds <code>nxt.view(B, 1)</code>, extends the mask by one column of ones, and bumps the position ids by one. The KV cache from Part 1 simply grows a batch dimension: one slice per row.</p>
+
+<h2>Why it should be almost free</h2>
+<p>Recall the shape of a decode trip from Part 1: about 35 ms of Python issuing kernel launches, plus about 2.4 ms for the GPU to read all 720 MB of weights once. Neither number depends on how many rows are in the batch. The launches are per kernel, not per row. The weights are read <em>once</em> and applied to every row. Only two things grow with B: the per-row KV cache reads, and a little per-row arithmetic.</p>
+
+<figure>
+<svg viewBox="0 0 680 170" role="img" aria-label="Decode trip cost versus batch size">
+  <text x="10" y="20" font-size="13" fill="var(--ink2)">one decode trip, cost by part</text>
+  <g font-size="12" fill="var(--ink)">
+    <text x="10" y="56">B = 1</text><text x="10" y="92">B = 8</text><text x="10" y="128">B = 32</text>
+  </g>
+  <g>
+    <rect x="70" y="42" width="350" height="20" fill="var(--waste)" opacity=".4"/><rect x="420" y="42" width="24" height="20" fill="var(--model)"/><rect x="444" y="42" width="2" height="20" fill="var(--cache)"/>
+    <rect x="70" y="78" width="350" height="20" fill="var(--waste)" opacity=".4"/><rect x="420" y="78" width="24" height="20" fill="var(--model)"/><rect x="444" y="78" width="8" height="20" fill="var(--cache)"/>
+    <rect x="70" y="114" width="350" height="20" fill="var(--waste)" opacity=".4"/><rect x="420" y="114" width="24" height="20" fill="var(--model)"/><rect x="444" y="114" width="26" height="20" fill="var(--cache)"/>
+  </g>
+  <text x="490" y="56" font-size="12" fill="var(--ink2)">≈ 37 ms, serves 1</text>
+  <text x="490" y="92" font-size="12" fill="var(--ink2)">≈ 38 ms, serves 8</text>
+  <text x="490" y="128" font-size="12" fill="var(--ink2)">≈ 40 ms, serves 32</text>
+  <rect x="70" y="150" width="14" height="10" fill="var(--waste)" opacity=".4"/><text x="90" y="159" font-size="12" fill="var(--ink2)">Python launches</text>
+  <rect x="210" y="150" width="14" height="10" fill="var(--model)"/><text x="230" y="159" font-size="12" fill="var(--ink2)">weights read once</text>
+  <rect x="370" y="150" width="14" height="10" fill="var(--cache)"/><text x="390" y="159" font-size="12" fill="var(--ink2)">per-row KV + maths</text>
+</svg>
+<figcaption>Throughput is B ÷ trip time. If the trip barely moves, throughput grows almost linearly with B. This is the single biggest lever in serving, and it falls straight out of Part 1's diagnosis.</figcaption>
+</figure>
+
+<p>That is the prediction: decode trip time flat in B, tokens per second rising almost linearly. Prefill should behave differently — it is already compute-bound by tokens, and B rows of prompt mean B times the tokens.</p>
+
+<h2>The experiment</h2>
+<table>
+<tr><th style="width:140px">Setup</th><th></th></tr>
+<tr><td>Model</td><td><code>HuggingFaceTB/SmolLM2-360M-Instruct</code>, fp16, HuggingFace eager — no vLLM, no compile</td></tr>
+<tr><td>GPU</td><td>one NVIDIA L4 (24 GB, 300 GB/s)</td></tr>
+<tr><td>Prompts</td><td>4 short chat questions of different lengths (with the chat template, so the model knows how to stop), repeated to fill B = 1, 2, 4, 8, 16, 32</td></tr>
+<tr><td>Generate</td><td>64 tokens per row, greedy; one <code>model(...)</code> call per trip for all B rows</td></tr>
+<tr><td>Stop</td><td>record the trip at which each row emits its end token, but keep going to 64 — this is <em>static</em> batching, and the waste is the point</td></tr>
+</table>
+<p>Timed: the prefill trip, and the mean decode trip, with <code>torch.cuda.synchronize()</code> on both sides. Tokens per second is B × 1000 ÷ decode ms.</p>
+
+<h2>What came out</h2>
+<table>
+<tr><th>B</th><th>prompt tokens</th><th>prefill ms</th><th>decode ms / trip</th><th>tokens / s</th></tr>
+<tr><td>1</td><td>36</td><td>52.1</td><td>37.6</td><td>27</td></tr>
+<tr><td>2</td><td>37</td><td>46.8</td><td>42.0</td><td>48</td></tr>
+<tr><td>4</td><td>44</td><td>47.6</td><td>42.0</td><td>95</td></tr>
+<tr><td>8</td><td>44</td><td>47.6</td><td>42.2</td><td>190</td></tr>
+<tr><td>16</td><td>44</td><td>47.7</td><td>42.4</td><td>377</td></tr>
+<tr><td>32</td><td>44</td><td>49.4</td><td>42.7</td><td>749</td></tr>
+</table>
+<p>From B=2 to B=32 the decode trip moved by 0.7 ms. Sixteen times the users for a 2% longer trip; tokens per second up 28×, from 27 to 749. The prediction held.</p>
+
+<h2>Reading it</h2>
+<ul>
+  <li><strong>Flat decode, 42.0 → 42.7 ms.</strong> This is the diagram above, measured. The trip is paid per trip, not per user. The extra 0.7 ms is the KV reads growing: 32 rows × ~80 tokens × 40 KB ≈ 100 MB more to read per trip, which at 300 GB/s is about 0.3 ms, plus a little per-row arithmetic.</li>
+  <li><strong>The 4 ms step from B=1 to B=2 is not the GPU.</strong> With one row there is no padding, so attention takes a fast path. With two rows of different length a real mask has to be built and applied on every trip — a few more kernels, a few more launches, a few more milliseconds of Python. Overhead changed, not maths. That step is the price of the mask, not of the second user.</li>
+  <li><strong>Prefill creeps, 46.8 → 49.4 ms.</strong> Prefill is compute-bound by tokens. B=32 × 44 tokens = 1,408 tokens; 2 × 360M × 1,408 ≈ 1 TFLOP ≈ 8–15 ms of real maths on top of the ~35 ms overhead. A decode trip carries 32 tokens; a prefill trip carries 1,408. That is why one moves and the other does not.</li>
+  <li><strong>B=1 prefill 52.1 ms</strong> is the first-run allocation bump from Part 1 again. Ignore.</li>
+</ul>
+
+<div class="key"><p><strong>The idea of Part 2:</strong> decode cost is per trip, not per user. Put more users in the trip and the same ~40 ms serves all of them. Batching is how an overhead-bound (or memory-bound) loop turns into throughput.</p></div>
+
+<h2>The same finding in a real engine</h2>
+<p>This is not an artifact of a hand-written loop. Later in the series I run the same model under vLLM, which removes the 35 ms of Python entirely (fused kernels, <code>torch.compile</code>, CUDA graphs), and measure time per output token from the client side: <strong>4.26 ms at 8 concurrent users, 4.56 ms at 32.</strong> Four times the users, 0.3 ms per trip — the slope the arithmetic predicts (0.37 ms of extra KV reads). The flat line survives the move from 42 ms to 4 ms because it was never about Python; it is about reading the weights once.</p>
+
+<h2>Where it stops being free</h2>
+<p>Two limits, both from Part 1's arithmetic.</p>
+<p><strong>Compute.</strong> A decode trip at batch B does 2 × params × B FLOPs. On an L4 at ~60 usable TFLOPS, that crosses the 2.4 ms weight-read at B ≈ 400 for this model. Below that the trip is memory-bound and B is nearly free; above it every extra row costs real time. For a 70B model the crossover is the same ~400 tokens per trip, because both the compute and the weight read scale with parameters.</p>
+<p><strong>Memory.</strong> Every row in flight holds a KV cache: 40 KB per token for this model. 32 rows × 2,048 tokens of context is 2.6 GB — fine on 24 GB. But the weight read stays at 720 MB while the KV read grows with rows × context, and past about 18,000 tokens in flight (summed over all rows) the cache costs more to read than the model does. From there, adding rows slows the trip in proportion. A large model with long contexts lives on that side of the line permanently, which is why a modern serving engine is mostly a cache manager.</p>
+<pre>tokens / s      ≈ B ÷ trip_ms × 1000                 (while the trip is flat)
+trip is flat    while  2 × params × B ÷ TFLOPS  <  weights ÷ bandwidth    → B ≲ 400 on L4
+and             while  B × context × 40 KB      <  720 MB                 → ≲ 18k tokens in flight</pre>
+
+<h2>The two wastes</h2>
+<p>Static batching — fix the B rows at the start, run them all to the end — leaves two kinds of work on the floor, and the B=4 run shows both.</p>
+<p><strong>Padding.</strong> Every pad cell in the picture above still flows through the model. With four prompts of 36–44 tokens that is a few per cent; with one 2,000-token prompt batched against twenty short ones it is most of the batch.</p>
+<p><strong>Early finishers.</strong> In the B=4 run, row 1 (a haiku) emitted its end token at trip 15 and then rode 48 more trips, inventing a conversation nobody asked for. Row 2 finished at trip 57. Rows 0 and 3 never finished. Of 4 × 64 = 256 row-trips, 55 did nothing useful — 21% of the batch's decode work. With longer answers and more varied lengths it gets far worse, and the batch cannot drop a finished row or admit the user who arrived at trip 16.</p>
+<p>Both wastes have the same root: the batch is decided once. The fix is to decide it every trip — let rows leave when they finish and let new ones join. That is called continuous batching, and it is what makes a loop a scheduler.</p>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 3 — Who rides this trip.</strong> Admit new requests between trips, drop finished ones, and cope with the request that does not fit. Static batching against a continuous scheduler on the same 32 requests: mean time-to-first-token 3,666 ms → 1,844 ms, p95 8,021 → 3,848 ms, every seat full instead of 68%. The five knobs vLLM exposes for this, and the three metrics that tell you which one to turn.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step02_loop/lab02a_batch.py">lab02a_batch.py</a> — about 90 lines, runs on any single GPU in under two minutes. Measurements, as before, are open to checking.</p>
+</div>
+
+</main>
+</body>
+</html>
