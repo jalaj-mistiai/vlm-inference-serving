@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Record once, replay — Inference Engines from Scratch, Part 6</title>
+<meta name="description" content="The same decode trip at batch 8: 42.6 ms eager, 6.85 ms replayed from a CUDA graph, against a memory floor of 2.95 ms. What a CUDA graph is, the one thing that has to be right (.copy_, not =), why it only helps decode, and what vLLM does on top. Part 6 of a series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 6</p>
+<h1>Record once, replay</h1>
+<p class="standfirst">Five parts have changed who is in a trip and where its memory lives. The trip itself is still what Part 1 measured: 35 ms of Python issuing about 400 kernel launches for 2 ms of GPU work. This part is the first one that makes the trip cheaper — 6.2× from a hundred lines — and it is the single most common thing left switched off in production.</p>
+<p class="byline">Part 6 of a series. Earlier: <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">the loop</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">the second user</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part3/">who rides this trip</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part4/">memory in blocks</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part5/">the prompt you already paid for</a>. Back on the GPU.</p>
+
+<h2>What the code does today</h2>
+<p>Every <code>model(...)</code> call walks 32 layers in Python. Each layer asks the GPU for a dozen small things — a matmul, a norm, an add, a softmax — and each ask is a kernel launch that costs the CPU about 0.09 ms. Four hundred launches, 35 ms, and the GPU finishes each kernel in microseconds and waits for the next instruction.</p>
+
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="Eager mode: Python issues 400 separate kernel instructions per trip">
+  <defs><marker id="g1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <text x="20" y="26" font-size="14" font-weight="600" fill="var(--ink)">one decode trip today — eager</text>
+  <rect x="20" y="56" width="120" height="56" rx="8" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="1.5"/>
+  <text x="80" y="80" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--waste)">Python</text>
+  <text x="80" y="98" text-anchor="middle" font-size="12" fill="var(--waste)">issues each one</text>
+  <line x1="142" y1="84" x2="164" y2="84" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#g1)"/>
+  <g fill="var(--paper)" stroke="var(--line)">
+    <rect x="172" y="70" width="30" height="28" rx="4"/><rect x="206" y="70" width="30" height="28" rx="4"/><rect x="240" y="70" width="30" height="28" rx="4"/><rect x="274" y="70" width="30" height="28" rx="4"/><rect x="308" y="70" width="30" height="28" rx="4"/><rect x="342" y="70" width="30" height="28" rx="4"/><rect x="376" y="70" width="30" height="28" rx="4"/><rect x="410" y="70" width="30" height="28" rx="4"/>
+  </g>
+  <text x="452" y="89" font-size="12" fill="var(--ink2)">… 400 of them</text>
+  <line x1="516" y1="84" x2="534" y2="84" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#g1)"/>
+  <rect x="540" y="56" width="120" height="56" rx="8" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <text x="600" y="80" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--model)">GPU</text>
+  <text x="600" y="98" text-anchor="middle" font-size="12" fill="var(--model)">runs each one</text>
+  <text x="172" y="128" font-size="12" fill="var(--ink2)">one slip = one kernel: q_proj, k_proj, attention, … × 32 layers</text>
+  <text x="20" y="174" font-size="13" fill="var(--ink2)">Python takes ~0.09 ms to issue one slip. The GPU takes ~0.005 ms to run it.</text>
+  <text x="20" y="200" font-size="13" fill="var(--ink2)">400 slips × 0.09 ms ≈ 35 ms. That is your whole trip.</text>
+  <text x="20" y="226" font-size="13" fill="var(--ink2)">The GPU’s real work in that trip: ~2 ms. It waits the other 33 to be told what to do.</text>
+</svg>
+</figure>
+
+<h2>What a CUDA graph changes</h2>
+<p>A CUDA graph is a recording. Run the trip once in capture mode: the kernels do not execute, CUDA writes down which ones were asked for, in what order, on which memory. From then on <code>graph.replay()</code> hands the whole recording to the GPU in one call. The driver walks the kernels itself. Python is not involved after that one line.</p>
+
+<figure>
+<svg viewBox="0 0 680 290" role="img" aria-label="CUDA graph: record the 400 instructions once, replay with one call each trip">
+  <defs><marker id="g2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <text x="20" y="26" font-size="14" font-weight="600" fill="var(--ink)">with a CUDA graph</text>
+  <text x="20" y="87" font-size="12.5" fill="var(--ink2)">once, at start-up</text>
+  <g fill="var(--paper)" stroke="var(--line)">
+    <rect x="140" y="62" width="26" height="24" rx="4"/><rect x="170" y="62" width="26" height="24" rx="4"/><rect x="200" y="62" width="26" height="24" rx="4"/><rect x="230" y="62" width="26" height="24" rx="4"/><rect x="260" y="62" width="26" height="24" rx="4"/><rect x="290" y="62" width="26" height="24" rx="4"/><rect x="320" y="62" width="26" height="24" rx="4"/><rect x="350" y="62" width="26" height="24" rx="4"/>
+  </g>
+  <line x1="386" y1="74" x2="416" y2="74" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#g2)"/>
+  <rect x="424" y="52" width="224" height="44" rx="8" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <text x="536" y="71" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--cache)">one recording</text>
+  <text x="536" y="88" text-anchor="middle" font-size="12" fill="var(--cache)">all 400, fixed addresses</text>
+  <text x="20" y="173" font-size="12.5" fill="var(--ink2)">every trip after</text>
+  <rect x="140" y="146" width="90" height="44" rx="8" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="1.5"/>
+  <text x="185" y="173" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--waste)">Python</text>
+  <line x1="232" y1="168" x2="262" y2="168" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#g2)"/>
+  <rect x="268" y="146" width="96" height="44" rx="8" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <text x="316" y="173" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--cache)">replay()</text>
+  <line x1="366" y1="168" x2="396" y2="168" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#g2)"/>
+  <rect x="402" y="146" width="246" height="44" rx="8" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <text x="525" y="165" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--model)">GPU</text>
+  <text x="525" y="182" text-anchor="middle" font-size="12" fill="var(--model)">runs all 400 back to back</text>
+  <text x="20" y="230" font-size="13" fill="var(--ink2)">Python’s share of the trip is now one call: ~0.1 ms instead of 35 ms.</text>
+  <text x="20" y="256" font-size="13" fill="var(--ink2)">Nothing waits between kernels — the GPU drives them itself.</text>
+  <text x="20" y="282" font-size="13" fill="var(--ink2)">Trip ≈ what the GPU actually does ≈ weight read + KV read ≈ a few ms.</text>
+</svg>
+</figure>
+
+<p>The price is rigidity. A recording is a fixed sequence of kernels on <strong>fixed memory addresses</strong>, so replay only works if nothing about the trip has moved:</p>
+<ul>
+  <li><strong>Static input buffers.</strong> You cannot pass a new tensor; you copy the new token ids <em>into</em> the buffer the recording points at.</li>
+  <li><strong>Static cache.</strong> The KV cache is pre-allocated at a fixed shape and written in place. A cache that reallocates as it grows would move, and the recording would write into freed memory.</li>
+  <li><strong>Fixed shapes.</strong> One recording serves one batch size. Engines capture a handful — 1, 2, 4, 8, 16, 32 … — and pick the smallest that fits.</li>
+  <li><strong>No value-dependent control flow.</strong> Anything the CPU would decide per trip cannot be in the graph.</li>
+</ul>
+<p>Decode is the same shape every trip — B rows, one token each — so it records perfectly. Prefill is a different number of tokens every time, so engines run prefill eagerly and graph only the decode trips. This is why CUDA graphs fix TPOT and not TTFT.</p>
+
+<figure>
+<svg viewBox="0 0 680 210" role="img" aria-label="Eager launches versus a recorded graph replayed with one launch">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">A · eager: the CPU issues every kernel, one at a time</text>
+  <text x="10" y="48" font-size="12" fill="var(--ink)">CPU</text>
+  <g fill="var(--waste)" opacity=".75">
+    <rect x="60" y="36" width="12" height="16"/><rect x="76" y="36" width="12" height="16"/><rect x="92" y="36" width="12" height="16"/><rect x="108" y="36" width="12" height="16"/><rect x="124" y="36" width="12" height="16"/><rect x="140" y="36" width="12" height="16"/><rect x="156" y="36" width="12" height="16"/><rect x="172" y="36" width="12" height="16"/><rect x="188" y="36" width="12" height="16"/><rect x="204" y="36" width="12" height="16"/><rect x="220" y="36" width="12" height="16"/><rect x="236" y="36" width="12" height="16"/><rect x="252" y="36" width="12" height="16"/><rect x="268" y="36" width="12" height="16"/><rect x="284" y="36" width="12" height="16"/><rect x="300" y="36" width="12" height="16"/><rect x="316" y="36" width="12" height="16"/><rect x="332" y="36" width="12" height="16"/><rect x="348" y="36" width="12" height="16"/><rect x="364" y="36" width="12" height="16"/><rect x="380" y="36" width="12" height="16"/><rect x="396" y="36" width="12" height="16"/><rect x="412" y="36" width="12" height="16"/><rect x="428" y="36" width="12" height="16"/><rect x="444" y="36" width="12" height="16"/><rect x="460" y="36" width="12" height="16"/><rect x="476" y="36" width="12" height="16"/><rect x="492" y="36" width="12" height="16"/><rect x="508" y="36" width="12" height="16"/><rect x="524" y="36" width="12" height="16"/><rect x="540" y="36" width="12" height="16"/><rect x="556" y="36" width="12" height="16"/><rect x="572" y="36" width="12" height="16"/><rect x="588" y="36" width="12" height="16"/><rect x="604" y="36" width="12" height="16"/><rect x="620" y="36" width="12" height="16"/>
+  </g>
+  <text x="10" y="80" font-size="12" fill="var(--ink)">GPU</text>
+  <g fill="var(--model)">
+    <rect x="70" y="68" width="3" height="16"/><rect x="86" y="68" width="3" height="16"/><rect x="102" y="68" width="3" height="16"/><rect x="118" y="68" width="3" height="16"/><rect x="134" y="68" width="3" height="16"/><rect x="150" y="68" width="3" height="16"/><rect x="166" y="68" width="3" height="16"/><rect x="182" y="68" width="3" height="16"/><rect x="198" y="68" width="3" height="16"/><rect x="214" y="68" width="3" height="16"/><rect x="230" y="68" width="3" height="16"/><rect x="246" y="68" width="3" height="16"/><rect x="262" y="68" width="3" height="16"/><rect x="278" y="68" width="3" height="16"/><rect x="294" y="68" width="3" height="16"/><rect x="310" y="68" width="3" height="16"/><rect x="326" y="68" width="3" height="16"/><rect x="342" y="68" width="3" height="16"/><rect x="358" y="68" width="3" height="16"/><rect x="374" y="68" width="3" height="16"/><rect x="390" y="68" width="3" height="16"/><rect x="406" y="68" width="3" height="16"/><rect x="422" y="68" width="3" height="16"/><rect x="438" y="68" width="3" height="16"/><rect x="454" y="68" width="3" height="16"/><rect x="470" y="68" width="3" height="16"/><rect x="486" y="68" width="3" height="16"/><rect x="502" y="68" width="3" height="16"/><rect x="518" y="68" width="3" height="16"/><rect x="534" y="68" width="3" height="16"/><rect x="550" y="68" width="3" height="16"/><rect x="566" y="68" width="3" height="16"/><rect x="582" y="68" width="3" height="16"/><rect x="598" y="68" width="3" height="16"/><rect x="614" y="68" width="3" height="16"/><rect x="630" y="68" width="3" height="16"/>
+  </g>
+  <text x="60" y="104" font-size="12" fill="var(--ink2)">trip = the length of the red chain ≈ 35 ms. GPU idle ~95%.</text>
+
+  <text x="10" y="142" font-size="13" fill="var(--ink2)">C · CUDA graph: the whole trip was recorded once; now it is one launch</text>
+  <text x="10" y="172" font-size="12" fill="var(--ink)">CPU</text>
+  <rect x="60" y="160" width="16" height="16" fill="var(--u2)"/>
+  <text x="84" y="172" font-size="12" fill="var(--u2)">replay()</text>
+  <text x="10" y="200" font-size="12" fill="var(--ink)">GPU</text>
+  <rect x="60" y="188" width="120" height="16" fill="var(--model)"/>
+  <text x="192" y="200" font-size="12" fill="var(--ink2)">the same ~400 kernels, now driven by the GPU itself, back to back</text>
+</svg>
+<figcaption>Nothing about the computation changed. Only who issues it, and how many times.</figcaption>
+</figure>
+
+<h2>The code</h2>
+<p>Three parts: static buffers, capture, replay.</p>
+<pre># 1. buffers the recording will point at — these addresses never change
+static_ids = torch.randint(0, vocab, (BATCH, 1), device="cuda")
+static_pos = torch.tensor([CTX], device="cuda")
+
+# 2. capture: run the trip once in record mode. Nothing executes;
+#    CUDA writes down which kernels were asked for, on which addresses.
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph):
+    static_out = model(static_ids, past_key_values=cache,
+                       cache_position=static_pos, use_cache=True)
+
+# 3. replay: one call per trip. Python is done after this line.
+for t in range(TRIPS):
+    static_pos.copy_(torch.tensor([CTX + t], device="cuda"))   # update IN PLACE
+    graph.replay()
+    nxt = static_out.logits[:, -1].argmax(-1, keepdim=True)
+    static_ids.copy_(nxt)                                      # feed back IN PLACE</pre>
+
+<h3>The one thing to get right</h3>
+<p>The recording does not say "run q_proj on whatever tensor you are handed". It says <strong>"run q_proj on the bytes at address X"</strong>. So every trip the new token has to be written <em>into</em> that address — which is what <code>.copy_()</code> does and what <code>=</code> does not:</p>
+<pre>static_ids = nxt          # ✗ points the Python name at a NEW tensor elsewhere;
+                          #   the recording still reads the old address → stale input
+static_ids.copy_(nxt)     # ✓ overwrites the bytes the recording points at</pre>
+<p>Same reason for the cache. A <code>StaticCache</code> is allocated once at full size and each new token is written into slot <code>cache_position</code>; nothing moves. The growing cache from Parts 1–5 would allocate a bigger tensor as it filled, and the replay would be writing into memory that no longer belongs to it. The <code>static_out</code> tensor works the same way in reverse: the replay overwrites it, so reading it after <code>replay()</code> gives this trip's logits.</p>
+
+<figure>
+<svg viewBox="0 0 680 200" role="img" aria-label="Capture once, replay many; inputs copied into static buffers">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <g font-size="12.5" fill="var(--ink)">
+    <rect x="20" y="30" width="180" height="60" rx="8" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="110" y="52" text-anchor="middle" font-weight="600">capture, once</text>
+    <text x="110" y="70" text-anchor="middle" fill="var(--ink2)">run the trip, record it</text>
+    <rect x="250" y="30" width="180" height="60" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="340" y="52" text-anchor="middle" font-weight="600">static buffers</text>
+    <text x="340" y="70" text-anchor="middle" fill="var(--ink2)">ids, positions, KV cache</text>
+    <rect x="480" y="30" width="180" height="60" rx="8" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="570" y="52" text-anchor="middle" font-weight="600" fill="var(--u2)">replay, every trip</text>
+    <text x="570" y="70" text-anchor="middle" fill="var(--u2)">one launch</text>
+  </g>
+  <g stroke="var(--ink2)" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <line x1="200" y1="60" x2="248" y2="60"/><line x1="430" y1="60" x2="478" y2="60"/>
+    <path d="M570 92 L570 130 L340 130 L340 92"/>
+  </g>
+  <text x="455" y="124" font-size="12" fill="var(--ink2)">next token copied back into the same buffer</text>
+  <text x="20" y="166" font-size="13" fill="var(--ink2)">The loop never allocates and never changes shape. That is the whole contract.</text>
+  <text x="20" y="188" font-size="13" fill="var(--ink2)">vLLM does this for you: <tspan font-family="IBM Plex Mono, monospace">enforce_eager=False</tspan> (the default) captures decode graphs at a set of batch sizes on start-up.</text>
+</svg>
+</figure>
+
+<div class="key"><p><strong>The idea of Part 6:</strong> the 35 ms was never the model's cost. It was the cost of <em>asking</em> for the model's work, 400 times per trip, in Python. Record the asking once and the trip falls to what the GPU actually does.</p></div>
+
+<h2>The experiment</h2>
+<table>
+<tr><th style="width:140px">Setup</th><th></th></tr>
+<tr><td>Trip</td><td>decode, batch 8, context 512, 50 trips, SmolLM2-360M fp16 on the L4</td></tr>
+<tr><td>Modes</td><td>A eager · B <code>torch.compile(mode="reduce-overhead")</code> · C hand-captured CUDA graph</td></tr>
+<tr><td>Same</td><td>model, <code>StaticCache</code>, tokens. The only difference is how the work reaches the GPU</td></tr>
+<tr><td>Floor</td><td>weights 720 MB ÷ 300 GB/s = 2.40 ms, plus KV 8 × 512 × 40 KB ÷ 300 GB/s = 0.55 ms → 2.95 ms</td></tr>
+</table>
+
+<h2>What came out</h2>
+<table>
+<tr><th>mode</th><th>median ms / trip</th><th>min</th><th>max</th><th>decode tok/s</th></tr>
+<tr><td>A eager</td><td>42.59</td><td>42.10</td><td>74.14</td><td>188</td></tr>
+<tr><td>B torch.compile</td><td colspan="4">skipped — Dynamo could not trace the HuggingFace cache object in this transformers version</td></tr>
+<tr><td>C CUDA graph</td><td><strong>6.85</strong></td><td>6.84</td><td>8.42</td><td><strong>1,168</strong></td></tr>
+</table>
+<p>6.2×. Same card, same model, same tokens out.</p>
+
+<h2>Reading it</h2>
+<ul>
+  <li><strong>35 ms of Python became about 0.1 ms.</strong> The CPU stopped issuing 400 kernels per trip; nothing else changed. 188 → 1,168 tokens per second.</li>
+  <li><strong>The jitter collapsed too.</strong> Eager: 42.1 min, 74.1 max, a 32 ms spread, because Python and the allocator occasionally stall. Graph: 6.84 to 8.42, 1.6 ms. For an SLA the spread matters as much as the median: p95 TPOT is a promise you can only keep if trips are tight.</li>
+  <li><strong>6.85 ms against a 2.95 ms floor — what is the other 3.9 ms?</strong> The kernels themselves. Graphs removed the cost of asking for the work; they did not make the work faster. Four hundred small unfused kernels still run one after another, and HuggingFace's attention is not FlashAttention. Closing that gap is a different tool.</li>
+  <li><strong>So two costs, separable.</strong> Launch overhead, fixed by graphs. Kernel quality, fixed by fusion and compilation. A production engine does both.</li>
+</ul>
+
+<h2>What a production engine does on top</h2>
+<p>Under vLLM, the same model on the same L4 measures <strong>4.26 ms</strong> per decode trip at eight users — between my hand-captured 6.85 and the 2.95 floor. Its start-up log shows the three things that close the gap, in order:</p>
+<ol>
+  <li><code>Fused: q_proj + k_proj + v_proj → qkv_proj</code> — the three attention projections glued into one wide matmul; <code>gate_proj + up_proj</code> likewise. Three launches become one, and the input is read from memory once instead of three times. Ninety-six launches gone before anything is recorded.</li>
+  <li><code>torch.compile … 13.4 s</code> — chains of small elementwise kernels (norm, residual add, rotary, activation) welded into single generated kernels. Fewer launches <em>and</em> fewer bytes moved. The thing mode B could not do on HuggingFace's model, vLLM does on its own rewrite of it.</li>
+  <li><code>Capturing CUDA graphs (FULL): 35/35 … 6 secs, 0.44 GiB</code> — my <code>capture_model()</code> thirty-five times, one per batch-size bucket. The 0.44 GiB is the static buffers.</li>
+</ol>
+<p>And the prediction from this part checks out downstream: Part 2's batch of 32 at 42 ms gave 749 tokens/s; at a graph-replayed trip the same batch should give roughly 4,700. vLLM at 32 concurrent users measured <strong>4,800</strong>.</p>
+
+<div class="key"><p><strong>The flag.</strong> vLLM turns all of this on by default. <code>--enforce-eager</code> turns graph capture off — useful for debugging, because inside a replayed graph you cannot print or set a breakpoint — and it is a one-line flag that is easy to leave in a launch script. The server still works, every decode trip is several times slower, and nothing in the logs says so. The only tell is TPOT. Finding it left on is a real production incident.</p></div>
+
+<h2>What this changes</h2>
+<p><strong>The remaining floor is physics.</strong> After graphs and fused kernels, a decode trip costs (weights + KV in flight) ÷ bandwidth plus a small fixed cost per trip. If it is still slower than that, the problem is a kernel, not a launch.</p>
+<p><strong>The scheduler runs six times more often.</strong> Trips are 6× shorter, so a queued request waits ~7 ms for admission instead of ~42. TTFT improves without touching a scheduler knob.</p>
+<p><strong>The next lever is bytes.</strong> With the asking cost gone, the trip is dominated by reading 720 MB of weights and the KV cache. The only way to make that faster is to read fewer bytes — which is quantisation.</p>
+
+<figure>
+<svg viewBox="0 0 680 170" role="img" aria-label="Engine with graph capture added to the model runner">
+  <rect x="10" y="14" width="660" height="142" rx="10" fill="none" stroke="var(--cache)" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="26" y="38" fill="var(--cache)" font-size="14" font-weight="600">model runner after Step 6</text>
+  <g font-size="12.5" fill="var(--ink)">
+    <rect x="30" y="56" width="180" height="56" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="120" y="78" text-anchor="middle" font-weight="600">prefill path</text><text x="120" y="96" text-anchor="middle" fill="var(--ink2)">eager — shapes vary</text>
+    <rect x="250" y="56" width="180" height="56" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="340" y="78" text-anchor="middle" font-weight="600" fill="var(--u2)">decode path</text><text x="340" y="96" text-anchor="middle" fill="var(--u2)">graph per batch size</text>
+    <rect x="470" y="56" width="180" height="56" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="560" y="78" text-anchor="middle" font-weight="600">static KV cache</text><text x="560" y="96" text-anchor="middle" fill="var(--ink2)">fixed address, written in place</text>
+  </g>
+  <text x="30" y="140" font-size="12.5" fill="var(--ink2)">The scheduler and block manager are unchanged; only how a trip reaches the GPU is different.</text>
+</svg>
+</figure>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 7 — Fewer bytes.</strong> Two separate knobs that get confused for one: quantise the weights, or quantise the cache. On the L4 the decode floor goes 2.95 ms → 1.16 ms at int4 weights → 0.88 ms with fp8 cache on top, and fp8 cache alone doubles the users that fit — 238 → 477 at 2k context. Why weight-only int4 makes prefill <em>slower</em>, and which knob answers which complaint.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step06_graph/lab06a_cudagraph.py">lab06a_cudagraph.py</a> — eager, compiled and hand-captured modes of one decode trip, with the static-buffer pattern above. One GPU, a minute.</p>
+</div>
+
+</main>
+</body>
+</html>
