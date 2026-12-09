@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Who rides this trip — Inference Engines from Scratch, Part 3</title>
+<meta name="description" content="Static batching against a per-trip scheduler on the same 32 requests: p95 time-to-first-token 8,021 ms → 3,848 ms, 68% → 100% useful GPU work. Continuous batching, the five vLLM knobs behind it, and the three metrics that tell you which one to turn. Part 3 of a measured series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 3</p>
+<h1>Who rides this trip</h1>
+<p class="standfirst">Part 2 left two kinds of waste on the floor: finished rows that kept riding, and new arrivals that waited for a whole batch to end. The fix is one change of viewpoint — decide the batch every trip, not once — and it halves p95 time-to-first-token on the same hardware. This is where a loop becomes a scheduler.</p>
+<p class="byline">Part 3 of a series. <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">Part 1</a> built the loop; <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">Part 2</a> put 32 users in it for 2% more per trip. No GPU in this part: the scheduler is a loop of decisions, and the GPU only supplies a price per trip.</p>
+
+<p>The batch in Part 2 was a fixed set of rows for a fixed number of trips. A row that finished at trip 15 rode to trip 64 inventing text nobody wanted; a user who arrived at trip 30 waited outside until the batch ended. The GPU does not care <em>which</em> rows are in a trip — only that there are rows. So why decide them once?</p>
+
+<figure>
+<svg viewBox="0 0 680 290" role="img" aria-label="Static versus continuous batching timelines with rows leaving and joining">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">static: batch of 3, cap 3, a 4th user arrives at trip 20</text>
+  <g font-size="12" fill="var(--ink)">
+    <text x="10" y="44">u1</text><text x="10" y="66">u2</text><text x="10" y="88">u3</text><text x="10" y="110">u4</text>
+  </g>
+  <rect x="40" y="32" width="300" height="16" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <rect x="40" y="54" width="90" height="16" rx="3" fill="var(--model-soft)" stroke="var(--model)"/><rect x="130" y="54" width="210" height="16" rx="3" fill="var(--waste-soft)" stroke="var(--waste)" stroke-dasharray="3 2"/>
+  <rect x="40" y="76" width="200" height="16" rx="3" fill="var(--model-soft)" stroke="var(--model)"/><rect x="240" y="76" width="100" height="16" rx="3" fill="var(--waste-soft)" stroke="var(--waste)" stroke-dasharray="3 2"/>
+  <rect x="140" y="98" width="200" height="16" rx="3" fill="var(--waste-soft)" stroke="var(--waste)" stroke-dasharray="3 2"/><rect x="340" y="98" width="120" height="16" rx="3" fill="var(--u2-soft)" stroke="var(--u2)"/>
+  <text x="350" y="66" font-size="11.5" fill="var(--waste)">done, still riding</text>
+  <text x="150" y="110" font-size="11.5" fill="var(--waste)">waiting for the batch to end</text>
+  <text x="470" y="110" font-size="11.5" fill="var(--u2)">u4 finally starts</text>
+
+  <text x="10" y="160" font-size="13" fill="var(--ink2)">continuous: same users, same cap of 3</text>
+  <g font-size="12" fill="var(--ink)">
+    <text x="10" y="186">u1</text><text x="10" y="208">u2</text><text x="10" y="230">u3</text><text x="10" y="252">u4</text>
+  </g>
+  <rect x="40" y="174" width="300" height="16" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <rect x="40" y="196" width="90" height="16" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <rect x="40" y="218" width="200" height="16" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <rect x="140" y="240" width="120" height="16" rx="3" fill="var(--u2-soft)" stroke="var(--u2)"/>
+  <text x="136" y="208" font-size="11.5" fill="var(--u2)">← seat freed, u4 takes it next trip</text>
+  <text x="270" y="252" font-size="11.5" fill="var(--u2)">u4 done 200 ms earlier, no idle rows</text>
+  <line x1="40" y1="276" x2="460" y2="276" stroke="var(--ink2)" stroke-width="1"/>
+  <text x="250" y="288" text-anchor="middle" font-size="11.5" fill="var(--ink2)">trips →</text>
+</svg>
+<figcaption>Same GPU, same trips. Continuous batching removes the red: no finished row rides, no waiting row idles while a seat is free.</figcaption>
+</figure>
+
+<h2>A trip is a decision</h2>
+<p>Rename the loop. A trip is no longer "step <em>k</em> of batch <em>n</em>". It is a fresh question: <strong>given the requests I have right now, which rows go into this forward pass?</strong> The answer can change every trip. That single shift is continuous batching — the Orca paper called it iteration-level scheduling — and every serving engine is built around it.</p>
+
+<figure>
+<svg viewBox="0 0 680 300" role="img" aria-label="The scheduler loop: finish, admit, build trip, run, sample, repeat">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <g font-size="13" fill="var(--ink)">
+    <rect x="20" y="30" width="130" height="60" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="85" y="54" text-anchor="middle" font-weight="600">1 · finish</text><text x="85" y="74" text-anchor="middle" font-size="12" fill="var(--ink2)">EOS or max → free row</text>
+    <rect x="190" y="30" width="130" height="60" rx="8" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="255" y="54" text-anchor="middle" font-weight="600" fill="var(--u2)">2 · admit</text><text x="255" y="74" text-anchor="middle" font-size="12" fill="var(--u2)">from queue, while room</text>
+    <rect x="360" y="30" width="130" height="60" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="425" y="54" text-anchor="middle" font-weight="600">3 · build trip</text><text x="425" y="74" text-anchor="middle" font-size="12" fill="var(--ink2)">new rows: prefill</text><text x="425" y="86" text-anchor="middle" font-size="12" fill="var(--ink2)">old rows: decode</text>
+    <rect x="530" y="30" width="130" height="60" rx="8" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+    <text x="595" y="54" text-anchor="middle" font-weight="600" fill="var(--model)">4 · run</text><text x="595" y="74" text-anchor="middle" font-size="12" fill="var(--model)">one forward pass</text>
+    <rect x="530" y="150" width="130" height="60" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="595" y="174" text-anchor="middle" font-weight="600">5 · sample</text><text x="595" y="194" text-anchor="middle" font-size="12" fill="var(--ink2)">one token per row</text>
+    <rect x="360" y="150" width="130" height="60" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="425" y="174" text-anchor="middle" font-weight="600">6 · stream</text><text x="425" y="194" text-anchor="middle" font-size="12" fill="var(--ink2)">token → each user</text>
+  </g>
+  <g stroke="var(--ink2)" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <line x1="150" y1="60" x2="188" y2="60"/><line x1="320" y1="60" x2="358" y2="60"/><line x1="490" y1="60" x2="528" y2="60"/>
+    <line x1="595" y1="90" x2="595" y2="148"/><line x1="530" y1="180" x2="492" y2="180"/>
+    <path d="M360 180 L85 180 L85 92"/>
+  </g>
+  <text x="200" y="172" font-size="12" fill="var(--ink2)">next trip — the whole loop is ~40 ms</text>
+  <rect x="20" y="236" width="640" height="44" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-dasharray="5 4"/>
+  <text x="340" y="254" text-anchor="middle" font-size="12.5" fill="var(--cache)">KV memory: step 1 frees it, step 2 asks “is there room?”, step 3 needs each row’s cache to exist on its own</text>
+  <text x="340" y="270" text-anchor="middle" font-size="12.5" fill="var(--cache)">— which is why the cache has to become per-request storage (Step 4)</text>
+</svg>
+<figcaption>Steps 1–3 are the scheduler. Steps 4–5 are what you already have from Step 2. Step 6 is new: results go out as they happen.</figcaption>
+</figure>
+
+<p>Four decisions fall out of that loop, and each one maps to a knob you will meet in vLLM.</p>
+
+<h3>When does a row leave?</h3>
+<p>After every trip, check every row: end-of-sequence token, or <code>max_tokens</code> reached? Then it leaves <em>now</em>, its cache is freed, and its seat is open next trip. This alone removes the early-finisher waste.</p>
+
+<h3>When does a row join?</h3>
+<p>At the top of every trip, look at the queue. Admit waiting requests, oldest first, while two things hold: a seat is free, and there is enough KV memory for the prompt plus a margin for the answer. A new arrival now waits at most one trip — tens of milliseconds — instead of a whole run.</p>
+
+<h3>Prefill and decode in the same trip?</h3>
+<p>A newly admitted row needs prefill: hundreds of tokens of compute-bound work. The rows already running need decode: one token each. Put them in the same forward pass and the trip takes as long as the prefill — every running user's next token stalls. Run the prefill alone first and the stall is the same, just sequenced. The third option is to cut the new prompt into chunks and feed one chunk per trip beside the decode rows:</p>
+
+<figure>
+<svg viewBox="0 0 680 190" role="img" aria-label="Mixed prefill trip versus chunked prefill: trip length over time">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">trip length over time, 4 decode rows, then a 1,500-token prompt arrives</text>
+  <text x="10" y="56" font-size="12" fill="var(--ink)">mixed</text>
+  <g>
+    <rect x="60" y="44" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/><rect x="104" y="44" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/>
+    <rect x="148" y="44" width="150" height="16" fill="var(--waste-soft)" stroke="var(--waste)"/>
+    <rect x="302" y="44" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/><rect x="346" y="44" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/><rect x="390" y="44" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/>
+  </g>
+  <text x="150" y="76" font-size="11.5" fill="var(--waste)">one 150 ms trip: 4 users wait 110 ms extra for their next token</text>
+  <text x="10" y="116" font-size="12" fill="var(--ink)">chunked</text>
+  <g>
+    <rect x="60" y="104" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/><rect x="104" y="104" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/>
+    <rect x="148" y="104" width="62" height="16" fill="var(--cache-soft)" stroke="var(--cache)"/><rect x="214" y="104" width="62" height="16" fill="var(--cache-soft)" stroke="var(--cache)"/><rect x="280" y="104" width="62" height="16" fill="var(--cache-soft)" stroke="var(--cache)"/>
+    <rect x="346" y="104" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/><rect x="390" y="104" width="40" height="16" fill="var(--model-soft)" stroke="var(--model)"/>
+  </g>
+  <text x="150" y="136" font-size="11.5" fill="var(--cache)">three ~60 ms trips, each with a 500-token chunk beside the 4 decode rows</text>
+  <text x="10" y="172" font-size="12" fill="var(--ink2)">same total work; chunked spreads the new user’s cost so nobody’s TPOT spikes</text>
+</svg>
+</figure>
+
+<p>Chunked prefill is what vLLM does by default. The chunk size — the token budget per trip — is the knob, and it is a direct trade: a bigger budget gives the new user a faster first token and gives everyone else a bumpier stream. The scheduler is literally trading one user's first token against everyone else's next token.</p>
+
+<h3>What if memory runs out?</h3>
+<p>Running rows grow by one cached token per trip, so admit-time estimates are eventually wrong and the cache fills. The scheduler must <strong>preempt</strong>: pick a running row, drop its cache, put it back in the queue, redo its prefill later. Expensive — but the alternative is an out-of-memory crash. Every engine counts preemptions, and a climbing counter means the memory promise was too generous.</p>
+
+<div class="key"><p><strong>The idea of Part 3:</strong> a trip is a scheduling decision, not a batch step. Every few tens of milliseconds the engine asks who finished, who can join, and how much new work rides beside the old. Time-to-first-token, time-per-output-token and throughput are all outputs of that decision.</p></div>
+
+<h2>The experiment</h2>
+<p>No GPU this time. The scheduler is pure logic; the forward pass is a cost. So the lab replays the same trace of requests through two schedulers and prices every trip with Part 1's formula:</p>
+<pre>trip_ms = 35 + max( 2 × params × tokens_in_trip ÷ 60 TFLOPS ,
+                    (weights + context_tokens × 40 KB) ÷ 300 GB/s )</pre>
+<table>
+<tr><th style="width:140px">Setup</th><th></th></tr>
+<tr><td>Requests</td><td>12, seeded: arrivals over 1.3 s, prompts 35–363 tokens, answers 15–115 tokens</td></tr>
+<tr><td>Static</td><td>cap 4, FIFO; a batch pads to its longest prompt, runs until its longest answer ends, and only then does the next batch start</td></tr>
+<tr><td>Continuous</td><td>cap 4, FIFO; every trip: finish, admit, mixed prefill + decode, no padding</td></tr>
+<tr><td>Same</td><td>the trace, the cost formula, the cap. The only difference is who rides which trip</td></tr>
+</table>
+
+<h2>What came out</h2>
+<table>
+<tr><th></th><th>mean TTFT</th><th>p95 TTFT</th><th>mean latency</th><th>makespan</th><th>tok/s</th><th>useful row-trips</th></tr>
+<tr><td>static</td><td>3,666 ms</td><td>8,021 ms</td><td>6,197 ms</td><td>13,270 ms</td><td>62</td><td>68%</td></tr>
+<tr><td>continuous</td><td>1,844 ms</td><td>3,848 ms</td><td>4,372 ms</td><td>9,129 ms</td><td>90</td><td>100%</td></tr>
+</table>
+<p>Same 820 tokens generated, same per-trip price, same four seats. Continuous finished four seconds sooner and halved p95 TTFT, because no trip ever carried a finished row and no seat sat empty while someone waited.</p>
+
+<h2>Reading it</h2>
+<ul>
+  <li><strong>Request 0 is identical in both</strong> — TTFT 39 ms, latency ~977 ms. It arrived alone; there was nothing to schedule around. Scheduling only matters under contention.</li>
+  <li><strong>Request 1 is static's trap.</strong> It arrived at 110 ms, while request 0 was already running <em>as a batch of one</em>. Static could not let it in until that batch ended at about 1 s: TTFT 956 ms. Continuous admitted it at the next trip: 46 ms.</li>
+  <li><strong>Request 4 shows the cap.</strong> TTFT 687 ms vs 679 ms — nearly the same. Requests 0–3 filled all four seats in both schedulers, so request 4 waited for a seat either way. Continuous batching does not beat the row cap; it only stops seats being wasted.</li>
+  <li><strong>Request 9 is the early-finisher story in reverse.</strong> A 15-token answer. Static: TTFT 8,074 ms, because it sat behind two full batches. Continuous: it slipped into a freed seat at 3,638 ms and was done 500 ms later.</li>
+  <li><strong>Useful row-trips 68% → 100%.</strong> A third of static's GPU trips carried a row that had already finished. Continuous is 100% by construction.</li>
+  <li><strong>Mean TTFT is still 1.8 s.</strong> Four seats, twelve arrivals in 1.3 s: most requests waited for a seat. That is a capacity problem, not a scheduling one. The fix is a higher cap or a bigger GPU — and the next section is about telling those two apart.</li>
+</ul>
+
+<div class="key"><p><strong>Continuous batching removes waste, not capacity.</strong> It halves p95 TTFT on the same hardware, and then the wait that remains tells you how much hardware you actually need.</p></div>
+
+<h2>The five knobs and the three metrics</h2>
+<p>You will not write the scheduler. You will tune it, and you will be asked why it is slow. Every vLLM scheduling flag is one of the four decisions above with a number attached:</p>
+<table>
+<tr><th>knob (vLLM name)</th><th>what it sets</th><th>trades</th></tr>
+<tr><td><code>--max-num-seqs</code></td><td>seats — rows per trip</td><td>throughput ↑ vs TPOT ↑ and memory</td></tr>
+<tr><td><code>--max-num-batched-tokens</code></td><td>token budget per trip; chunked prefill falls out of it</td><td>TTFT ↓ vs TPOT spikes ↑</td></tr>
+<tr><td><code>--max-model-len</code></td><td>longest any one sequence may get</td><td>fewer preemptions vs fewer concurrent users</td></tr>
+<tr><td><code>--gpu-memory-utilization</code></td><td>fraction of VRAM for weights + cache</td><td>more cache vs headroom</td></tr>
+<tr><td>preemption / queue limit</td><td>what happens when the cache is full</td><td>re-queue cost vs OOM; reject early vs TTFT balloons</td></tr>
+</table>
+<p>Two of these deserve a line, because they are routinely confused. <code>max_model_len</code> is a limit on a <em>sequence</em>: prompt plus everything generated, for one request, across its whole life. <code>max_num_batched_tokens</code> is a limit on a <em>trip</em>: the sum of tokens from every row riding it — one per decoding row, a chunk per prefilling row. One is how long a row can be; the other is how much a trip can do. Neither needs to be bigger than the other.</p>
+<p>And each metric answers exactly one question:</p>
+<table>
+<tr><th>metric</th><th>the question</th><th>if it is bad</th></tr>
+<tr><td>queue depth</td><td>am I admitting fast enough?</td><td>growing while the cache sits half-empty → seats too few</td></tr>
+<tr><td>KV cache occupancy</td><td>is memory the limit, or idle?</td><td>pinned near 100% → memory-bound; near 0% with a queue → scheduler-bound</td></tr>
+<tr><td>preemptions</td><td>did I over-promise memory?</td><td>climbing → <code>max_model_len</code> or <code>max_num_seqs</code> too generous for the VRAM</td></tr>
+</table>
+<p>Read the first two together — one says how much load there is, the other says why you are or are not keeping up:</p>
+<table>
+<tr><th>queue</th><th>cache</th><th>meaning</th><th>action</th></tr>
+<tr><td>~0</td><td>near full</td><td>healthy: busy, nobody waiting</td><td>fine; watch preemptions</td></tr>
+<tr><td>growing</td><td>near full</td><td>at capacity: each request holds more cache than you can afford</td><td>shorter <code>max_model_len</code>, cap <code>max_tokens</code>, fp8 cache, or more GPUs</td></tr>
+<tr><td>growing</td><td>half empty</td><td>the engine is holding back for no reason</td><td>raise <code>max_num_seqs</code></td></tr>
+<tr><td>~0</td><td>mostly empty</td><td>over-provisioned</td><td>fewer GPUs, or more traffic</td></tr>
+</table>
+<p>In one line: queue depth says whether I am keeping up, cache occupancy says why I am not, preemptions say the memory estimate was wrong. A full queue is never the normal state. Request 4 in the experiment above is the third row of that table seen from inside: queue growing, memory idle, cap too low.</p>
+
+<h2>What this changes</h2>
+<p><strong>The heart of a serving engine is two blocks.</strong> The scheduler and the memory manager. The scheduler is the only block that <em>decides</em> anything; everything after this part — paging, caching, CUDA graphs, quantisation, speculation — makes a trip cheaper but does not change who is in it. Every tuning flag in vLLM or SGLang is a scheduler setting in disguise.</p>
+<p><strong>The scheduler cannot act alone.</strong> It admits a request only if memory says there is room, and it drops a finished row only if memory can free that row by itself. In Part 2 the cache was one <code>[B, …]</code> tensor; a row could not leave without rebuilding the whole thing. The scheduler needs per-request storage that can be allocated and freed one row at a time, in the middle of a run, without copying. That is a memory-allocator problem, and it is the next part.</p>
+
+<figure>
+<svg viewBox="0 0 680 240" role="img" aria-label="Engine state after step 3: queue, running set, per-request caches, scheduler">
+  <rect x="10" y="14" width="660" height="212" rx="10" fill="none" stroke="var(--cache)" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="26" y="38" fill="var(--cache)" font-size="14" font-weight="600">engine state after Step 3</text>
+  <g font-size="12.5" fill="var(--ink)">
+    <rect x="30" y="56" width="140" height="64" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="100" y="78" text-anchor="middle">waiting queue</text><text x="100" y="96" text-anchor="middle" fill="var(--ink2)">requests + arrival time</text><text x="100" y="110" text-anchor="middle" fill="var(--ink2)">FIFO</text>
+    <rect x="190" y="56" width="140" height="64" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="260" y="78" text-anchor="middle" fill="var(--u2)" font-weight="600">scheduler</text><text x="260" y="96" text-anchor="middle" fill="var(--u2)">finish / admit / build</text><text x="260" y="110" text-anchor="middle" fill="var(--u2)">runs every trip</text>
+    <rect x="350" y="56" width="140" height="64" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="420" y="78" text-anchor="middle">running set</text><text x="420" y="96" text-anchor="middle" fill="var(--ink2)">per row: tokens so far,</text><text x="420" y="110" text-anchor="middle" fill="var(--ink2)">done flag, cache handle</text>
+    <rect x="510" y="56" width="140" height="64" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="580" y="78" text-anchor="middle">KV memory</text><text x="580" y="96" text-anchor="middle" fill="var(--ink2)">one cache per request</text><text x="580" y="110" text-anchor="middle" fill="var(--ink2)">add / free independently</text>
+    <rect x="190" y="142" width="300" height="56" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+    <text x="340" y="166" text-anchor="middle" fill="var(--model)" font-weight="600">model + sampler</text><text x="340" y="184" text-anchor="middle" fill="var(--model)">unchanged from Step 2; now fed a different row set each trip</text>
+  </g>
+  <text x="30" y="216" font-size="12.5" fill="var(--ink2)">New since Step 2: the queue, the scheduler, and the cache split per request instead of one [B, …] tensor.</text>
+</svg>
+</figure>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 4 — Memory in blocks.</strong> Give every request a contiguous slab of cache, sized for the worst case, and an L4 serves 3 users at a time with 76% of its memory reserved for answers that never arrive. Hand out 16-token blocks from a free list instead, and the same GPU serves 11 — p95 TTFT 5,981 ms → 60 ms. Paged attention, and why the KV cache is really a page table.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step03_sched/lab03a_sched_sim.py">lab03a_sched_sim.py</a> — a two-scheduler simulator with the trip cost as a function, no GPU needed. Change the cap, the arrival rate or the cost model and watch the table move.</p>
+</div>
+
+</main>
+</body>
+</html>
