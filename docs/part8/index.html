@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Guess, then check — Inference Engines from Scratch, Part 8</title>
+<meta name="description" content="A memory-bound decode trip can verify several tokens for the price of one. Let a small draft guess four, check them in a single target pass, keep the longest correct prefix: 2.6 tokens per trip measured, identical output under greedy decoding — and a wall clock that got slower, for a reason worth knowing. Speculative decoding, Part 8 of a series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 8</p>
+<h1>Guess, then check</h1>
+<p class="standfirst">Seven parts have made a decode trip cheaper. One thing has not changed since Part 1: each trip produces one token per row. The trip reads 720 MB of weights to score a single next token, and the arithmetic to score five would cost almost nothing extra. The only reason we score one is that we do not know the next until we have this one — unless someone guesses.</p>
+<p class="byline">Part 8 of a series. Earlier: <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">the loop</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">the second user</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part3/">who rides this trip</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part4/">memory in blocks</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part5/">the prompt you already paid for</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part6/">record once, replay</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part7/">fewer bytes</a>. This one has a result that went the wrong way, and the reason is the point.</p>
+
+<h2>Spare capacity</h2>
+<p>A decode trip after Parts 6 and 7 is a memory read with a sliver of compute on top. Ask the strange question: what if the same trip scored five candidate tokens instead of one? The weights are read once either way. Five tokens of arithmetic is still tiny beside the read. So checking five candidates costs nearly the same as producing one — decode has always had this spare capacity.</p>
+
+<figure>
+<svg viewBox="0 0 680 190" role="img" aria-label="A decode trip with one token versus the same trip verifying five tokens: nearly the same cost">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">cost of one target trip</text>
+  <text x="10" y="54" font-size="12.5" fill="var(--ink)">1 token</text>
+  <rect x="90" y="40" width="340" height="22" rx="3" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <rect x="430" y="40" width="6" height="22" rx="2" fill="var(--waste)"/>
+  <text x="260" y="55" text-anchor="middle" font-size="11.5" fill="var(--model)">weights + KV read</text>
+  <text x="446" y="55" font-size="11.5" fill="var(--ink2)">compute</text>
+  <text x="10" y="104" font-size="12.5" fill="var(--ink)">5 tokens</text>
+  <rect x="90" y="90" width="340" height="22" rx="3" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <rect x="430" y="90" width="30" height="22" rx="2" fill="var(--waste)"/>
+  <text x="260" y="105" text-anchor="middle" font-size="11.5" fill="var(--model)">weights + KV read — unchanged</text>
+  <text x="468" y="105" font-size="11.5" fill="var(--ink2)">compute × 5, still small</text>
+  <text x="10" y="154" font-size="12.5" fill="var(--ink2)">Memory-bound means the read dominates. Five tokens through the same read is nearly free. That spare capacity is what speculative decoding spends.</text>
+</svg>
+</figure>
+
+<h2>The round</h2>
+<p>Two models. A <strong>draft</strong>, small and fast and imperfect, and the <strong>target</strong>, the one you actually want answers from.</p>
+<ol>
+  <li><strong>Guess.</strong> The draft generates K tokens the ordinary way, one cheap trip each.</li>
+  <li><strong>Check.</strong> The target runs <em>one</em> forward pass over the context plus all K guesses. Because it is causal, that single pass gives its own prediction at every position: what it would have said after guess 1, after guess 2, and so on.</li>
+  <li><strong>Keep the longest matching prefix.</strong> Walk the guesses left to right. Each one the target agrees with is kept. At the first disagreement, stop, and keep the target's own token there instead. If all K agreed, keep the target's token after them as a bonus.</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="One speculative round: four draft guesses, target verifies, three accepted plus one correction">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">one round, K = 4</text>
+  <text x="10" y="56" font-size="12.5" fill="var(--ink)">draft guesses</text>
+  <g font-size="12" text-anchor="middle">
+    <rect x="130" y="40" width="80" height="26" rx="4" fill="var(--cache-soft)" stroke="var(--cache)"/><text x="170" y="57" fill="var(--cache)">the</text>
+    <rect x="218" y="40" width="80" height="26" rx="4" fill="var(--cache-soft)" stroke="var(--cache)"/><text x="258" y="57" fill="var(--cache)">sky</text>
+    <rect x="306" y="40" width="80" height="26" rx="4" fill="var(--cache-soft)" stroke="var(--cache)"/><text x="346" y="57" fill="var(--cache)">is</text>
+    <rect x="394" y="40" width="80" height="26" rx="4" fill="var(--cache-soft)" stroke="var(--cache)"/><text x="434" y="57" fill="var(--cache)">green</text>
+  </g>
+  <text x="10" y="106" font-size="12.5" fill="var(--ink)">target says</text>
+  <g font-size="12" text-anchor="middle">
+    <rect x="130" y="90" width="80" height="26" rx="4" fill="var(--model-soft)" stroke="var(--model)"/><text x="170" y="107" fill="var(--model)">the</text>
+    <rect x="218" y="90" width="80" height="26" rx="4" fill="var(--model-soft)" stroke="var(--model)"/><text x="258" y="107" fill="var(--model)">sky</text>
+    <rect x="306" y="90" width="80" height="26" rx="4" fill="var(--model-soft)" stroke="var(--model)"/><text x="346" y="107" fill="var(--model)">is</text>
+    <rect x="394" y="90" width="80" height="26" rx="4" fill="var(--model-soft)" stroke="var(--model)"/><text x="434" y="107" fill="var(--model)">blue</text>
+    <rect x="482" y="90" width="80" height="26" rx="4" fill="var(--model-soft)" stroke="var(--model)" stroke-dasharray="4 3"/><text x="522" y="107" fill="var(--model)">because</text>
+  </g>
+  <g font-size="14" text-anchor="middle">
+    <text x="170" y="140" fill="var(--u2)">✓</text><text x="258" y="140" fill="var(--u2)">✓</text><text x="346" y="140" fill="var(--u2)">✓</text><text x="434" y="140" fill="var(--waste)">✗</text>
+  </g>
+  <text x="10" y="178" font-size="12.5" fill="var(--ink)">kept</text>
+  <text x="130" y="178" font-size="12.5" fill="var(--ink2)">the · sky · is · <tspan fill="var(--model)" font-weight="600">blue</tspan> — three accepted guesses plus the target’s correction. 4 tokens from 1 target trip.</text>
+  <text x="10" y="212" font-size="12.5" fill="var(--ink2)">The dashed “because” is wasted this round: it was predicted after a guess that turned out wrong. Had all four matched, it would have been the free fifth token.</text>
+</svg>
+<figcaption>Greedy throughout, so what you keep is exactly what the target alone would have produced, token for token. The target never speaks a word it did not choose itself.</figcaption>
+</figure>
+
+<p>Every token kept is one the target chose at that position — either by agreeing with the draft or by overriding it. The draft proposes; it never decides. Under greedy decoding the output is bit-identical to the target alone; under sampling, a rejection-sampling rule keeps the distribution identical. Speculative decoding is lossless. It is a speed trick, not an approximation.</p>
+
+<h3>The one number</h3>
+<p>Call α the probability that the target agrees with a draft token. With K guesses, the expected tokens kept per target trip is</p>
+<pre>tokens per target trip = (1 − α^(K+1)) ÷ (1 − α)
+
+α = 0.5, K = 4  →  1.94       α = 0.7, K = 4  →  2.77       α = 0.9, K = 4  →  4.10</pre>
+<p>That is the gain in target trips. The net gain has to pay for the draft — each round is one target trip plus K draft trips — so:</p>
+<pre>speed-up ≈ tokens_per_round × t_target ÷ (t_target + K × t_draft)</pre>
+<p>Three things decide it: how often the draft is right, how much cheaper the draft is than the target, and K. And α depends on the task as much as the model pair — boilerplate and code accept far more than open prose — which is why you measure it on your own traffic rather than take a paper's number.</p>
+
+<div class="key"><p><strong>The idea of Part 8:</strong> a memory-bound decode trip can verify several tokens for the price of one. Let something cheap guess them, let the target check them in one pass, keep the longest correct prefix. The output is unchanged; the number of target trips falls by the acceptance rate.</p></div>
+
+<h2>The experiment</h2>
+<table>
+<tr><th style="width:140px">Setup</th><th></th></tr>
+<tr><td>Target</td><td>SmolLM2-360M-Instruct, fp16</td></tr>
+<tr><td>Draft</td><td>SmolLM2-135M-Instruct — same family, same tokeniser</td></tr>
+<tr><td>K</td><td>4 guesses per round, greedy throughout</td></tr>
+<tr><td>Prompts</td><td>four, 128 new tokens each; plain target-only loop against the hand-rolled guess → check → keep round</td></tr>
+<tr><td>Mode</td><td>eager, both — the same hand-written loops as Part 1, no graphs</td></tr>
+</table>
+<p>The verify step is the whole trick in one line: run the target over context + K guesses, take the argmax at the last K+1 positions, and compare position by position against the guesses.</p>
+
+<h2>What came out</h2>
+<table>
+<tr><th>prompt</th><th>plain target trips</th><th>spec target trips</th><th>draft trips</th><th>accepted</th><th>tokens / target trip</th><th>same output?</th></tr>
+<tr><td>why the sky is blue</td><td>128</td><td>50</td><td>200</td><td>39%</td><td>2.56</td><td>yes</td></tr>
+<tr><td>history of the bicycle</td><td>128</td><td>51</td><td>204</td><td>38%</td><td>2.51</td><td><strong>no</strong></td></tr>
+<tr><td>steps to make tea</td><td>128</td><td>43</td><td>172</td><td>49%</td><td>2.98</td><td>yes</td></tr>
+<tr><td>what a hard hat is for</td><td>52</td><td>23</td><td>92</td><td>32%</td><td>2.26</td><td>yes</td></tr>
+</table>
+<p>Target forward passes 436 → 167: <strong>2.61× fewer</strong>. Wall clock, eager: 16.4 s → 29.9 s — <strong>slower</strong>.</p>
+
+<h2>Reading it</h2>
+<ul>
+  <li><strong>The mechanism worked.</strong> Each verify trip returned about 2.6 tokens — roughly 1.6 accepted guesses plus the target's own correction. The list-shaped prompt (tea) reached 3 per trip; prose sat near 2.5. That spread is the task-dependence of acceptance, visible across four prompts.</li>
+  <li><strong>The wall clock went the other way, for a reason the series already taught.</strong> In eager mode every trip costs ~35 ms of Python whatever the model's size, so the draft's trips are not cheap here: 167 target + 668 draft = 835 trips against the plain loop's 436. Twice the trips, twice the time. The draft is only "cheap" when trip cost tracks model size — which means under CUDA graphs, or in a real engine. Part 1's lesson, one more time.</li>
+  <li><strong>One output diverged.</strong> Greedy speculation should be bit-identical, and three of four were. The fourth is fp16 arithmetic: the verify pass computes K+1 positions in one batched pass, the plain loop computes them one at a time, and the two accumulate rounding differently. Where the target's top two tokens are nearly tied, that can flip an argmax. Real engines see this too; it is numerical, not a flaw in the method. In fp32 all four match.</li>
+  <li><strong>And one mistake of mine, kept in.</strong> The script's first projection fed the accepted-over-proposed ratio (0.40) into the formula above, which wants the per-position probability. Different quantities; it predicted 1.64 tokens per trip when the run measured 2.6. The published script uses the measured figure. The lesson is not about speculation — it is that a formula with the wrong input looks exactly as confident as one with the right input.</li>
+</ul>
+
+<h2>What 2.6 tokens per trip actually buys</h2>
+<p>Put the measured acceptance into the speed-up formula, with trip costs that track model size — graph-replayed, not eager:</p>
+<pre>speed-up = tokens_per_round × t_target ÷ (t_target + K × t_draft)
+
+L4,   360M target / 135M draft:    2.6 × 3.0 ÷ (3.0 + 4 × 1.2)  ≈ 1.0×    break-even
+H100, 70B target / 1B draft:       2.6 × 55  ÷ (55  + 4 × 8)    ≈ 1.6×    a real win</pre>
+<p>Same acceptance, opposite verdicts. On the L4 pair the draft costs 40% of the target, so four draft trips eat the whole saving. On the H100 pair the draft is 15%, and 2.6 tokens per round is a clean 1.6×. The ratio of draft cost to target cost decides whether α is worth anything at all.</p>
+
+<h2>When it stops helping</h2>
+<p>The trick rests on the target trip being memory-bound with compute to spare. Two things remove that:</p>
+<ul>
+  <li><strong>Large batches.</strong> At 64 concurrent users the target already fills its compute with 64 real tokens per trip; verifying 5 × 64 candidates is now real work. Speculative decoding helps most at low concurrency — one user wanting a fast stream — and fades as batch grows, which is exactly where Part 2's batching takes over the job.</li>
+  <li><strong>A draft that is not much cheaper.</strong> The L4 line above. The draft must be a small fraction of the target — or not a separate model at all.</li>
+</ul>
+<p>It also does not help prefill, and it does not reduce memory; the draft needs its own weights and cache. It is a TPOT lever only.</p>
+
+<h2>Drafts that are not models</h2>
+<p>The draft only has to guess. It does not have to be a transformer.</p>
+<table>
+<tr><th>draft</th><th>how it guesses</th><th>good for</th></tr>
+<tr><td>small model</td><td>a 1–2B sibling of the target</td><td>general text; the classic form</td></tr>
+<tr><td>n-gram / prompt lookup</td><td>copies spans that already appear in the context</td><td>RAG, summarisation, editing — anything that repeats its prompt; no extra model at all</td></tr>
+<tr><td>EAGLE / Medusa / MTP heads</td><td>small heads on the target that predict several tokens from its own hidden state</td><td>highest α for the least overhead; needs a trained head per model</td></tr>
+<tr><td>DFlash</td><td>a block-diffusion drafter that proposes the whole block in one pass</td><td>attacks the K × t_draft term directly</td></tr>
+</table>
+<p>In vLLM all of these are <code>--speculative-config</code> variants. n-gram is the one to try first on a document workload — it costs nothing and often accepts 60–80%.</p>
+<p>Read the recent work as one arc: draft-target (a second model, K sequential trips) → EAGLE (a head on the target, cheaper drafting, better α because it sees the target's hidden state) → DFlash (one pass for the whole block). Each step cuts the draft term in the denominator of the same formula. NVIDIA's introduction to the topic (Li, Yu and Guo, 2025) covers the first two; their DFlash post (Elmeleegy et al., 2026) reports up to 15× over plain decoding on gpt-oss-120b across eight Blackwell GPUs and 3–5.8× at concurrency 1 on a single GPU — vendor numbers on their own benchmarks, and worth reading as such.</p>
+
+<div class="key"><p><strong>Speculative decoding cut target trips by 2.6× and the output stayed the target's own — the mechanism is real.</strong> Whether that turns into wall-clock depends on two things the mechanism cannot change: that trips cost what model size implies, and that the draft is much cheaper than the target. Measure α on your traffic, then do the one-line sum before promising anything.</p></div>
+
+<figure>
+<svg viewBox="0 0 680 170" role="img" aria-label="Engine with a draft stage before the target verify step">
+  <defs><marker id="s8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <rect x="10" y="14" width="660" height="142" rx="10" fill="none" stroke="var(--cache)" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="26" y="38" fill="var(--cache)" font-size="14" font-weight="600">decode path after Step 8</text>
+  <g font-size="12.5">
+    <rect x="30" y="56" width="150" height="56" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="105" y="78" text-anchor="middle" font-weight="600" fill="var(--cache)">draft</text><text x="105" y="96" text-anchor="middle" fill="var(--cache)">K cheap trips</text>
+    <rect x="220" y="56" width="150" height="56" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+    <text x="295" y="78" text-anchor="middle" font-weight="600" fill="var(--model)">target verify</text><text x="295" y="96" text-anchor="middle" fill="var(--model)">1 trip, K+1 positions</text>
+    <rect x="410" y="56" width="150" height="56" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="485" y="78" text-anchor="middle" font-weight="600" fill="var(--ink)">accept</text><text x="485" y="96" text-anchor="middle" fill="var(--ink2)">longest match + 1</text>
+  </g>
+  <g stroke="var(--ink2)" stroke-width="1.5" fill="none" marker-end="url(#s8)">
+    <line x1="180" y1="84" x2="218" y2="84"/><line x1="370" y1="84" x2="408" y2="84"/>
+    <path d="M560 84 L600 84 L600 130 L105 130 L105 114"/>
+  </g>
+  <text x="30" y="150" font-size="12.5" fill="var(--ink2)">Scheduler and cache are unchanged. The accepted tokens are appended to the KV cache exactly as before; rejected guesses are dropped.</text>
+</svg>
+</figure>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 9 — Meet the real engine.</strong> Eight toys, one per box. Now run vLLM on the same model and the same card, find every box in its code, and read its start-up log as Parts 1–8 replaying in order: fused projections, torch.compile, a 19.31 GiB block pool carved from what is left, thirty-five CUDA graphs. Then measure: 4.26 ms per decode trip at eight users, 4.56 at thirty-two, against a hand-built 6.85 and a 2.95 floor.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step08_specdec/lab08a_specdec.py">lab08a_specdec.py</a> — a hand-rolled guess / check / keep loop in under a hundred lines, with the per-prompt table above as its output. References: <a href="https://developer.nvidia.com/blog/an-introduction-to-speculative-decoding-for-reducing-latency-in-ai-inference/">An Introduction to Speculative Decoding</a> (NVIDIA, 2025); <a href="https://developer.nvidia.com/blog/boost-inference-performance-up-to-15x-on-nvidia-blackwell-using-dflash-speculative-decoding/">DFlash on Blackwell</a> (NVIDIA, 2026).</p>
+</div>
+
+</main>
+</body>
+</html>
