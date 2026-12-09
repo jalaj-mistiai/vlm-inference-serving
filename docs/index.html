@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Inference Engines from Scratch — a measured series on LLM and VLM serving</title>
+<meta name="description" content="How LLM inference engines actually work, rebuilt one idea at a time on a single NVIDIA L4 and measured at every step: the loop, batching, continuous batching, paged KV, prefix caching, CUDA graphs, quantisation, speculative decoding, then vLLM itself. Each part is a runnable lab.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+.part{display:grid;grid-template-columns:52px 1fr;gap:14px;padding:16px 0;border-bottom:1px solid var(--line)}
+.part .n{font-size:14px;color:var(--ink2);padding-top:4px}
+.part h3{margin:0 0 4px;font-size:18px}
+.part h3 a{text-decoration:none}
+.part h3 a:hover{text-decoration:underline}
+.part p{margin:0;font-size:16px;color:var(--ink2)}
+.part .num{color:var(--ink);font-weight:500}
+.soon{opacity:.6}
+.soon .tag{display:inline-block;font-size:12px;border:1px solid var(--line);border-radius:4px;padding:1px 6px;margin-left:8px;vertical-align:middle;color:var(--ink2)}
+h2.arc{margin-top:40px}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">A measured series</p>
+<h1>Inference Engines from Scratch</h1>
+<p class="standfirst">How LLM and VLM serving engines actually work, rebuilt one idea at a time on a single NVIDIA L4 and measured at every step. Each part is a small program, the number it produced, and what that number means when a customer says "it's slow".</p>
+<p class="byline">By Jalaj · code and labs at <a href="https://github.com/jalaj-mistiai/vlm-inference-serving">github.com/jalaj-mistiai/vlm-inference-serving</a> · model throughout: SmolLM2-360M, so every lab runs in minutes on one GPU</p>
+
+<p>Everyone building with LLMs eventually installs vLLM, sets three flags, and moves on. That is the right call. But the day the latency graph goes wrong, three flags are not enough, and "it's slow" is not a diagnosis. This series goes back to zero: a loop around a model, timed per trip, and then one idea added at a time — each as the smallest program that shows it, each measured before the next.</p>
+
+<p>Three formulas carry the whole thing. Everything else is a consequence of which term wins:</p>
+<pre>trip time   = overhead + max(compute, memory)
+compute     = 2 × params × tokens_in_trip ÷ TFLOPS
+memory      = (weights + KV in flight) ÷ bandwidth</pre>
+
+<h2 class="arc">I · The engine</h2>
+<p class="small">Nine parts. Parts 1, 2, 5, 6, 8 and 9 run on the GPU; 3, 4 and 5a are simulators, because the question is bookkeeping, not kernels.</p>
+<div class="part"><div class="n">Part 1</div><div><h3><a href="part1/">The loop is the engine</a></h3><p>A 360M model on an L4 spends 95% of every decode step waiting for Python. Two hand-written loops, timed per trip — and the formula the whole series runs on.</p><p class="num">naive 37.7 ms · cached 36.7 ms · the cache bought 3%</p></div></div>
+<div class="part"><div class="n">Part 2</div><div><h3><a href="part2/">The second user</a></h3><p>One decode trip serving 32 users costs 42.7 ms against 42.0 ms for two. Why batching is almost free, and where it stops being free.</p><p class="num">27 → 749 tok/s for a 2% longer trip</p></div></div>
+<div class="part"><div class="n">Part 3</div><div><h3><a href="part3/">Who rides this trip</a></h3><p>Decide the batch every trip, not once. Static against continuous on the same 32 requests, the five vLLM knobs, and the three metrics that tell you which to turn.</p><p class="num">p95 TTFT 8,021 → 3,848 ms · 68% → 100% useful work</p></div></div>
+<div class="part"><div class="n">Part 4</div><div><h3><a href="part4/">Memory in blocks</a></h3><p>A contiguous slab per request serves 3 users with 76% of memory reserved for nothing. 16-token blocks from a free list serve 11. Paged attention is a page table.</p><p class="num">p95 TTFT 5,981 → 60 ms · 244 vs 1,667 users on an L4</p></div></div>
+<div class="part"><div class="n">Part 5</div><div><h3><a href="part5/">The prompt you already paid for</a></h3><p>Hash full blocks, keep them with a reference count, skip prefill for every block a new request matches. And why prompt order decides what it is worth.</p><p class="num">51% of prefill skipped · 519 → 60 ms on the real model, identical output</p></div></div>
+<div class="part"><div class="n">Part 6</div><div><h3><a href="part6/">Record once, replay</a></h3><p>35 ms of Python issuing 400 kernel launches becomes one call. The same decode trip, three ways, and the one thing that has to be right.</p><p class="num">42.6 → 6.85 ms, floor 2.95 · the flag that gets left on</p></div></div>
+<div class="part"><div class="n">Part 7</div><div><h3><a href="part7/">Fewer bytes</a></h3><p>Quantisation is two knobs, not one: the weights and the cache. Worked by hand against the trip formula, and why weight-only int4 makes prefill slower.</p><p class="num">decode floor 2.95 → 1.16 → 0.88 ms · fp8 cache doubles users</p></div></div>
+<div class="part"><div class="n">Part 8</div><div><h3><a href="part8/">Guess, then check</a></h3><p>A small draft guesses four tokens; the target checks them in one pass; keep the longest correct prefix. Lossless — and the wall clock got slower, for a reason worth knowing.</p><p class="num">2.6 tokens per target trip · break-even on L4, 1.6× on H100</p></div></div>
+<div class="part"><div class="n">Part 9</div><div><h3><a href="part9/">Meet the real engine</a></h3><p>vLLM on the same model and card. The start-up log read as Parts 1–8 replaying in order, every box found in the code, every knob by its real name, and the one line to keep.</p><p class="num">4.26 ms per trip at 8 users, 4.56 at 32 · 4,800 tok/s</p></div></div>
+
+
+<h2 class="arc">II · Serving vision in production</h2>
+<p class="small">The workload Part I was for: cameras, not chat. Same engine, same card, real frames — and then AWS.</p>
+<div class="part soon"><div class="n">Part 10</div><div><h3>When the prompt is a picture<span class="tag">coming</span></h3><p>A vision-language model on the same engine. Hundreds of visual tokens for three tokens of answer turns every trade-off in Part I on its head: prefill-dominant, TTFT-bound, the one case where int4 hurts.</p></div></div>
+<div class="part soon"><div class="n">Part 11</div><div><h3>Cameras per GPU<span class="tag">coming</span></h3><p>A production vLLM deployment on AWS with Prometheus and Grafana, a load generator shaped like N camera streams, and cost per camera as the number that matters.</p></div></div>
+<div class="part soon"><div class="n">Part 12</div><div><h3>Bedrock or your own box<span class="tag">coming</span></h3><p>The same camera-shaped traffic against a managed endpoint. Latency distributions, cost curves, and where the crossover sits.</p></div></div>
+<div class="part soon"><div class="n">Part 13</div><div><h3>Seeing or thinking<span class="tag">coming</span></h3><p>Does a reasoning VLM need its reasoning tokens for a safety verdict, or its visual tokens? Measured on the same rig.</p></div></div>
+
+
+<hr>
+
+<div class="next">
+<p><strong>How to read it.</strong> In order, one part a sitting. Every part ends with a prediction for the next, so you can check your own model of the engine against the measurement before reading on. Every number in the series came from a script in the repo; if one of them does not reproduce on your card, I would like to hear about it.</p>
+<p class="small">Measured on one NVIDIA L4 (24 GB, 300 GB/s, 120 fp16 TFLOPS peak) with HuggingFace Transformers for Parts 1–8 and vLLM V1 for Part 9. Reference: NVIDIA Technical Blog posts on speculative decoding and DFlash are cited where used.</p>
+</div>
+
+</main>
+</body>
+</html>
