@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fewer bytes — Inference Engines from Scratch, Part 7</title>
+<meta name="description" content="Quantisation is two knobs, not one: the weights and the KV cache. On an L4 the decode floor goes 2.95 → 1.16 → 0.88 ms, fp8 cache doubles the users that fit, and weight-only int4 makes prefill slower. Worked by hand, with which knob answers which complaint. Part 7 of a series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 7</p>
+<h1>Fewer bytes</h1>
+<p class="standfirst">After Part 6 a decode trip is a memory read: 720 MB of weights plus the KV cache, over 300 GB/s. You cannot read fewer weights or store fewer tokens. The one lever left is to make every stored number take fewer bytes — and it is two levers, not one, because the weights and the cache are two different objects in memory.</p>
+<p class="byline">Part 7 of a series. Earlier: <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">the loop</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">the second user</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part3/">who rides this trip</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part4/">memory in blocks</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part5/">the prompt you already paid for</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part6/">record once, replay</a>. This part is mostly arithmetic, done by hand, against the trip formula from Part 1.</p>
+
+<h2>The starting line</h2>
+<p>Part 6 ended with a 6.85 ms decode trip at batch 8 and a 2.95 ms floor. Here is the trip broken open:</p>
+
+<figure>
+<svg viewBox="0 0 680 190" role="img" aria-label="Breakdown of the 6.85 ms decode trip after Step 6">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">one decode trip after Step 6 — 6.85 ms, measured</text>
+  <rect x="20" y="40" width="10" height="32" fill="var(--waste)" opacity=".7"/>
+  <rect x="30" y="40" width="214" height="32" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <rect x="244" y="40" width="49" height="32" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <rect x="293" y="40" width="347" height="32" fill="var(--paper)" stroke="var(--ink2)" stroke-dasharray="4 3"/>
+  <text x="137" y="61" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--model)">weights read 2.40 ms</text>
+  <text x="268" y="61" text-anchor="middle" font-size="11" fill="var(--cache)">KV 0.55</text>
+  <text x="466" y="61" text-anchor="middle" font-size="12.5" fill="var(--ink2)">kernel inefficiency ~3.9 ms</text>
+  <text x="20" y="98" font-size="12.5" fill="var(--waste)">■ overhead ~0.1 ms — what is left of the 35 after CUDA graphs</text>
+  <text x="20" y="120" font-size="12.5" fill="var(--model)">■ 720 MB of fp16 weights ÷ 300 GB/s — read once, every trip, whatever the batch</text>
+  <text x="20" y="142" font-size="12.5" fill="var(--cache)">■ 8 rows × 512 tokens × 41 KB = 168 MB of KV ÷ 300 GB/s</text>
+  <text x="20" y="164" font-size="12.5" fill="var(--ink2)">□ unfused HuggingFace kernels, not FlashAttention — vLLM’s kernels close most of this</text>
+</svg>
+<figcaption>After Step 6 the Python is gone. The memory bar — weights plus KV — is now the physics floor of the trip, and it is what Step 7 will act on.</figcaption>
+</figure>
+
+<p>And the two trips a request pays — one prefill, then one decode per output token — worked with Part 1's formula. 360M parameters, batch 8, 512 tokens of context per row, L4 at 300 GB/s and 120 TFLOP/s peak:</p>
+<pre>prefill — one trip per request, compute-bound
+  tokens in trip  = 8 rows × 512 prompt tokens = 4,096
+  compute         = 2 × 360M × 4,096 ÷ 120 TFLOP/s  ≈ 24.5 ms
+  memory          = 720 MB ÷ 300 GB/s              ≈  2.4 ms
+  trip            = overhead + max(24.5, 2.4)      ≈ 25 ms
+
+decode — one trip per output token, memory-bound
+  tokens in trip  = 8 rows × 1 new token = 8
+  compute         = 2 × 360M × 8 ÷ 120 TFLOP/s     ≈ 0.05 ms
+  weights         = 360M × 2 B                     = 720 MB
+  KV in flight    = 8 × 512 tokens × 41 KB         = 168 MB
+  memory          = (720 + 168) MB ÷ 300 GB/s      ≈ 2.95 ms
+  trip            = 0.1 + max(0.05, 2.95)          ≈ 3.0 ms floor</pre>
+<p>A hundred-token answer is one prefill and a hundred decodes, so the decode trip is the one worth shrinking, and its cost is bytes ÷ bandwidth. Two kinds of bytes are in it, and a third kind decides how many users fit:</p>
+<ul>
+  <li><strong>On the clock:</strong> the weight read, 2.40 ms, and the KV read, 0.55 ms and growing with batch.</li>
+  <li><strong>In memory:</strong> the KV pool, about 488,000 tokens at 41 KB each in 20 GB. This decides users per card.</li>
+</ul>
+
+<h2>One number, fewer bytes</h2>
+<p>Everything above is measured in bytes, and every byte is part of a number. Quantisation changes one thing:</p>
+<pre>fp16   2 bytes per number
+fp8    1 byte per number        (int8 likewise)
+int4   ½ byte per number</pre>
+<p>Nothing about <em>how many</em> numbers changes. 360M weights are still 360M weights; a token's cache entry still has 2 × 32 × 5 × 64 values. Each takes less room. Apply that to the weight read:</p>
+
+<figure>
+<svg viewBox="0 0 680 200" role="img" aria-label="Decode trip bar before and after shrinking the weight bytes">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">decode trip: what shrinks when weights go from 2 bytes to 1</text>
+  <text x="10" y="52" font-size="12.5" fill="var(--ink)">fp16</text>
+  <rect x="60" y="38" width="8" height="24" fill="var(--waste)" opacity=".7"/>
+  <rect x="68" y="38" width="192" height="24" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <rect x="260" y="38" width="44" height="24" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <rect x="304" y="38" width="312" height="24" fill="var(--paper)" stroke="var(--ink2)" stroke-dasharray="4 3"/>
+  <text x="164" y="54" text-anchor="middle" font-size="11.5" fill="var(--model)">weights 2.40</text>
+  <text x="282" y="54" text-anchor="middle" font-size="10.5" fill="var(--cache)">KV</text>
+  <text x="460" y="54" text-anchor="middle" font-size="11.5" fill="var(--ink2)">kernels</text>
+  <text x="10" y="100" font-size="12.5" fill="var(--ink)">fp8 weights</text>
+  <rect x="60" y="86" width="8" height="24" fill="var(--waste)" opacity=".7"/>
+  <rect x="68" y="86" width="96" height="24" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <rect x="164" y="86" width="44" height="24" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <rect x="208" y="86" width="312" height="24" fill="var(--paper)" stroke="var(--ink2)" stroke-dasharray="4 3"/>
+  <text x="116" y="102" text-anchor="middle" font-size="11.5" fill="var(--model)">weights ?</text>
+  <text x="186" y="102" text-anchor="middle" font-size="10.5" fill="var(--cache)">KV</text>
+  <text x="364" y="102" text-anchor="middle" font-size="11.5" fill="var(--ink2)">kernels</text>
+  <text x="530" y="102" font-size="12" fill="var(--u2)">← trip gets shorter</text>
+  <text x="10" y="150" font-size="12.5" fill="var(--ink2)">The weights bar halves: same 360M numbers, half the bytes, half the read time.</text>
+  <text x="10" y="172" font-size="12.5" fill="var(--ink2)">The KV bar did not move — weight quantisation does not touch the cache. That is a separate setting.</text>
+</svg>
+</figure>
+
+<table>
+<tr><th>weights</th><th>bytes</th><th>read time</th><th>decode memory term (+168 MB KV)</th></tr>
+<tr><td>fp16</td><td>720 MB</td><td>2.40 ms</td><td>2.95 ms</td></tr>
+<tr><td>int8 / fp8</td><td>360 MB</td><td>1.20 ms</td><td>1.76 ms</td></tr>
+<tr><td>int4</td><td>180 MB</td><td>0.60 ms</td><td>1.16 ms</td></tr>
+</table>
+<p>And, separately, to the cache:</p>
+
+<figure>
+<svg viewBox="0 0 680 170" role="img" aria-label="KV pool before and after shrinking KV bytes per token">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">memory: what grows when KV entries go from 2 bytes to 1</text>
+  <text x="10" y="52" font-size="12.5" fill="var(--ink)">fp16 KV</text>
+  <rect x="80" y="38" width="560" height="24" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <text x="360" y="54" text-anchor="middle" font-size="11.5" fill="var(--cache)">20 GB pool = 488,000 tokens at 41 KB each</text>
+  <text x="10" y="100" font-size="12.5" fill="var(--ink)">fp8 KV</text>
+  <rect x="80" y="86" width="560" height="24" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+  <text x="360" y="102" text-anchor="middle" font-size="11.5" fill="var(--cache)">same 20 GB pool = ? tokens at ? KB each</text>
+  <text x="10" y="146" font-size="12.5" fill="var(--ink2)">The pool is the same size. Each token takes half the room, so twice as many tokens fit — and twice as many users.</text>
+</svg>
+</figure>
+
+<table>
+<tr><th>KV cache</th><th>KB per token</th><th>tokens in 20 GB</th><th>users at 2k context</th></tr>
+<tr><td>fp16</td><td>41.0</td><td>488,000</td><td>238</td></tr>
+<tr><td>fp8</td><td>20.5</td><td>977,000</td><td>477</td></tr>
+</table>
+<p>The two knobs together, decode memory term at batch 8, context 512:</p>
+<pre>fp16 weights + fp16 KV:   720 + 168 = 888 MB  →  2.95 ms
+int4 weights + fp16 KV:   180 + 168 = 348 MB  →  1.16 ms     the cache is now half the term
+int4 weights + fp8  KV:   180 +  84 = 264 MB  →  0.88 ms</pre>
+
+<div class="key"><p><strong>Two knobs, because two objects.</strong> Weight quantisation shrinks the weight read and the model's footprint. Cache quantisation shrinks the KV read and doubles the tokens that fit. Setting one says nothing about the other.</p></div>
+
+<h2>Does the arithmetic get cheaper, or only the bytes?</h2>
+<p>The tables above only show bytes moving. They say nothing about the compute bar — and the compute bar is what decides prefill. Whether it moves depends on one question: <strong>when the multiply runs, what precision are its two inputs in?</strong></p>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="Weight-only unpacks to fp16 before the multiply; W8A8 multiplies in 8-bit directly">
+  <defs><marker id="q3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">weight-only, W4A16 — AWQ, GPTQ, bnb nf4</text>
+  <rect x="20" y="30" width="110" height="40" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <text x="75" y="48" text-anchor="middle" font-size="12" fill="var(--model)">weights</text>
+  <text x="75" y="63" text-anchor="middle" font-size="11" fill="var(--model)">stored 4-bit</text>
+  <line x1="132" y1="50" x2="168" y2="50" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#q3)"/>
+  <rect x="172" y="30" width="110" height="40" rx="6" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="1.5"/>
+  <text x="227" y="48" text-anchor="middle" font-size="12" fill="var(--waste)">unpack</text>
+  <text x="227" y="63" text-anchor="middle" font-size="11" fill="var(--waste)">→ fp16, extra work</text>
+  <line x1="284" y1="50" x2="320" y2="50" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#q3)"/>
+  <rect x="324" y="30" width="150" height="40" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+  <text x="399" y="48" text-anchor="middle" font-size="12" fill="var(--ink)">fp16 × fp16</text>
+  <text x="399" y="63" text-anchor="middle" font-size="11" fill="var(--ink2)">activations fp16</text>
+  <text x="490" y="55" font-size="12.5" fill="var(--ink2)">compute unchanged</text>
+
+  <text x="10" y="128" font-size="13" fill="var(--ink2)">full, W8A8 — FP8, INT8</text>
+  <rect x="20" y="140" width="110" height="40" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+  <text x="75" y="158" text-anchor="middle" font-size="12" fill="var(--model)">weights</text>
+  <text x="75" y="173" text-anchor="middle" font-size="11" fill="var(--model)">stored fp8</text>
+  <line x1="132" y1="160" x2="320" y2="160" stroke="var(--ink2)" stroke-width="1.5" marker-end="url(#q3)"/>
+  <text x="226" y="152" text-anchor="middle" font-size="11" fill="var(--u2)">no unpack</text>
+  <rect x="324" y="140" width="150" height="40" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+  <text x="399" y="158" text-anchor="middle" font-size="12" fill="var(--u2)">fp8 × fp8</text>
+  <text x="399" y="173" text-anchor="middle" font-size="11" fill="var(--u2)">activations cast to fp8</text>
+  <text x="490" y="165" font-size="12.5" fill="var(--u2)">compute ≈ halved</text>
+  <text x="10" y="218" font-size="12.5" fill="var(--ink2)">Same number of multiply-adds in both. FP8 runs them on units that are ~2× faster; int4 runs them on the same fp16 units, plus unpacking.</text>
+</svg>
+</figure>
+
+<p>A matmul has two operands, the weight and the activation. <strong>Weight-only</strong> methods (AWQ, GPTQ, bitsandbytes nf4) store the weights in int4 but unpack them to fp16 just before the multiply, because the activations are fp16 and the tensor cores need both sides in the same format. Fewer bytes read; the same fp16 arithmetic; plus a little unpacking work. <strong>W8A8</strong> methods (FP8, INT8 on cards that support them) keep both operands in 8 bits and run on 8-bit tensor cores: fewer bytes <em>and</em> roughly twice the arithmetic throughput.</p>
+<p>Apply that to the two trips:</p>
+<table>
+<tr><th></th><th>fp16</th><th>int4 weight-only (AWQ)</th><th>FP8 W8A8</th></tr>
+<tr><td>prefill compute</td><td>24.5 ms</td><td>24.5 ms + unpacking</td><td>≈ 12 ms</td></tr>
+<tr><td>prefill memory</td><td>2.4 ms</td><td>0.6 ms</td><td>1.2 ms</td></tr>
+<tr><td><strong>prefill trip</strong></td><td><strong>≈ 25 ms</strong></td><td><strong>≈ 26 ms — slower</strong></td><td><strong>≈ 13 ms</strong></td></tr>
+<tr><td>decode compute</td><td>0.05 ms</td><td>0.05 ms + unpacking</td><td>0.03 ms</td></tr>
+<tr><td>decode memory</td><td>2.95 ms</td><td>1.16 ms</td><td>1.76 ms</td></tr>
+<tr><td><strong>decode trip floor</strong></td><td><strong>≈ 3.0 ms</strong></td><td><strong>≈ 1.3 ms</strong></td><td><strong>≈ 1.9 ms</strong></td></tr>
+</table>
+<p>Read the int4 prefill row. The memory saving, 2.4 → 0.6 ms, landed on the bar nobody was waiting for; the unpacking landed on the bar everybody was waiting for. That is the whole of the "we quantised and it got slower" story, and it is the mistake I would have made with my own prefill-dominant crop workload. On decode the bars are reversed, so the same change is a clear win.</p>
+
+<div class="key"><p><strong>Count the operands.</strong> Weight-only quantisation unpacks to fp16, so it helps decode and not prefill. W8A8 keeps both inputs 8-bit, so it helps both trips. Which one you want depends on which trip your workload is made of.</p></div>
+
+<h2>The three names</h2>
+<table>
+<tr><th></th><th>GPTQ</th><th>AWQ</th><th>FP8</th></tr>
+<tr><td>kind</td><td>weight-only, int4</td><td>weight-only, int4</td><td>W8A8</td></tr>
+<tr><td>how it chooses values</td><td>quantise one weight at a time; nudge the rest to cancel the error just made</td><td>find the ~1% of channels with the largest <em>activations</em>, scale them up so they survive rounding</td><td>a real 8-bit float (E4M3); only a scale per tensor or channel</td></tr>
+<tr><td>needs</td><td>calibration data; fits to it</td><td>calibration data; only picks scales</td><td>Ada / Hopper / Blackwell tensor cores</td></tr>
+<tr><td>use it for</td><td>int4 on any GPU</td><td>int4 on any GPU — the usual default</td><td>both trips, on a modern card</td></tr>
+</table>
+<p>The one idea from AWQ worth keeping: which weights matter is decided by the <em>activations</em> they meet, not by the weights' own size. Rounding a weight gives an error Δw, but what reaches the output is Δw × x — the same rounding does ten times the damage on a channel whose activations are ten times larger. AWQ scales those channels' weights up by a factor s before rounding, and their activations down by s at run time: the product is unchanged, the rounding error in the output shrinks by s. The activation scaling is folded into the previous layer, so it is free at inference.</p>
+<pre>rounding to steps of 0.5
+
+w = 0.3,  x = 10          true output 3.0
+  round w → 0.5           output error 0.2 × 10  = 2.0
+
+scale by s = 4
+w′ = 1.2, x′ = 2.5        true output 3.0, unchanged
+  round w′ → 1.0          output error 0.2 × 2.5 = 0.5      same bits, a quarter of the damage</pre>
+<p>The magnitude moved from the operand that gets rounded to the one that does not. "Activation-aware" means the <em>choice</em> of scales is informed by activations; the activations themselves stay fp16.</p>
+
+<h2>Which knob for which complaint</h2>
+<table>
+<tr><th>the customer says</th><th>what is actually limiting</th><th>knob</th><th>what moves</th></tr>
+<tr><td>"decode is slow" — TPOT too high</td><td>bytes per trip</td><td>weight quantisation (AWQ, FP8)</td><td>decode trip down; prefill only with FP8</td></tr>
+<tr><td>"we can't fit enough users" — preemptions climbing</td><td>the KV pool</td><td><code>--kv-cache-dtype fp8</code></td><td>~2× users at the same context; a smaller KV read too</td></tr>
+<tr><td>"the model doesn't fit on the card"</td><td>weight bytes</td><td>int4 weights</td><td>a 16 GB model becomes 4 GB and leaves room for cache</td></tr>
+<tr><td>"prefill is slow" — TTFT too high</td><td>compute</td><td>FP8 W8A8 — <em>not</em> AWQ</td><td>prefill roughly halves on Ada / Hopper</td></tr>
+</table>
+<p>The one that is wrong more often than any other: reaching for int4 to fix a prefill-heavy workload. A VLM fed images — hundreds of visual tokens per request, a few words out — is that workload.</p>
+<p>In vLLM the two knobs are two flags, and setting one says nothing about the other:</p>
+<pre>--quantization awq          # or gptq, fp8   — the weights
+--kv-cache-dtype fp8        # the cache      — independent</pre>
+
+<h3>Quality</h3>
+<table>
+<tr><th>precision</th><th>typical quality cost</th><th>notes</th></tr>
+<tr><td>fp8 weights</td><td>≈ none</td><td>the safe default on modern cards</td></tr>
+<tr><td>fp8 KV</td><td>≈ none at normal contexts</td><td>drift shows first on very long contexts</td></tr>
+<tr><td>int8 weights</td><td>small</td><td>widely supported, well understood</td></tr>
+<tr><td>int4 weights</td><td>noticeable, worse on small models</td><td>a 360M model has less redundancy to spare than a 70B one</td></tr>
+</table>
+<p>When an int4 eval drops, check three things before blaming the format: the calibration set (does it look like the traffic?), the group size (128 → 64 recovers a lot), and whether the eval is noisy at that sample size. And evaluate on the customer's task; leaderboard numbers do not transfer.</p>
+
+<h2>What the lab measured, and what it could not</h2>
+<p>The lab loads the model at fp16, int8 and int4 through bitsandbytes and computes the cache side. The cache arithmetic came out exactly as above — 41.0 KB per token, 488,281 tokens in 20 GB, 238 users at 2k; 20.5 KB, 976,562, 477 at fp8. The weight-side <em>timing</em> is the one honest gap in this series: the lab runs in eager mode, so the 35 ms of Python from Part 1 is back and a 1.8 ms memory saving sits invisibly inside it. The footprint falls 720 → 360 → 180 MB; the trip barely moves. That is not quantisation failing; it is the memory bar being hidden under overhead again, which is the first lesson of the series in reverse. The clean measurement is a vLLM run with <code>--quantization</code> set, where the trip is 4 ms and a halved weight read shows — and that is where I will take it in the production write-up that follows this series.</p>
+
+<div class="key"><p><strong>Part 7 in three lines.</strong> Quantisation makes numbers smaller; it shrinks the memory bar and only shows on the clock where memory was the long bar. Weight-only unpacks to fp16 and helps decode; W8A8 keeps the maths in 8-bit and helps both trips. FP8 KV is a separate knob, and it is the one that doubles your users.</p></div>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 8 — Guess, then check.</strong> After six parts of making a decode trip cheaper, one thing has not changed: each trip produces one token per row. Let a small draft model propose four tokens, verify all four with the big model in one trip, and keep the longest correct prefix: 2.6 tokens per trip measured, identical output under greedy decoding, and a speed-up that fades exactly when batching does the job instead.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step07_quant/lab07a_quant.py">lab07a_quant.py</a> — fp16 / int8 / int4 loads, footprint, a decode trip on each, and the cache arithmetic printed for your own GPU's numbers.</p>
+</div>
+
+</main>
+</body>
+</html>
