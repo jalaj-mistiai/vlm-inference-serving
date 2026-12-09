@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The prompt you already paid for — Inference Engines from Scratch, Part 5</title>
+<meta name="description" content="Hash every full KV block on its contents, keep finished blocks around with a reference count, and a new request skips prefill for every block it matches: p95 TTFT 1,574 → 69 ms in the simulator, 519 → 60 ms on a real L4, identical output. Prefix caching, and why prompt order decides what it is worth. Part 5 of a series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 5</p>
+<h1>The prompt you already paid for</h1>
+<p class="standfirst">Every chat turn re-sends the whole conversation. Every agent step re-sends the system prompt and the tool list. Every camera in a video product starts with the same instructions. Prefill — the compute-bound phase, the one that costs real GPU time — recomputes that identical beginning for every request. Part 4's block tables make it unnecessary, for nothing.</p>
+<p class="byline">Part 5 of a series. Earlier: <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">the loop</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">the second user</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part3/">who rides this trip</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part4/">memory in blocks</a>. Two labs here: a simulator and the real model.</p>
+
+<figure>
+<svg viewBox="0 0 680 200" role="img" aria-label="Three requests share a 256-token prefix; prefill recomputes it three times">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">three requests, what prefill computes</text>
+  <g font-size="12" fill="var(--ink)">
+    <text x="10" y="54">req A</text><text x="10" y="94">req B</text><text x="10" y="134">req C</text>
+  </g>
+  <rect x="60" y="40" width="300" height="22" rx="3" fill="var(--waste-soft)" stroke="var(--waste)"/><rect x="360" y="40" width="80" height="22" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <rect x="60" y="80" width="300" height="22" rx="3" fill="var(--waste-soft)" stroke="var(--waste)"/><rect x="360" y="80" width="40" height="22" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <rect x="60" y="120" width="300" height="22" rx="3" fill="var(--waste-soft)" stroke="var(--waste)"/><rect x="360" y="120" width="160" height="22" rx="3" fill="var(--model-soft)" stroke="var(--model)"/>
+  <text x="210" y="55" text-anchor="middle" font-size="11.5" fill="var(--waste)">same 256-token system prompt, computed again</text>
+  <text x="210" y="95" text-anchor="middle" font-size="11.5" fill="var(--waste)">and again</text>
+  <text x="210" y="135" text-anchor="middle" font-size="11.5" fill="var(--waste)">and again</text>
+  <text x="540" y="55" font-size="11.5" fill="var(--model)">own tokens</text>
+  <text x="10" y="180" font-size="13" fill="var(--ink2)">Identical input → identical K/V. The red is recomputation of numbers the GPU already produced.</text>
+</svg>
+</figure>
+
+<h2>A block depends only on what came before it</h2>
+<p>In a causal model the K and V for token 37 depend on tokens 0–37 and nothing after. So a 16-token block's K/V is fully determined by its own sixteen tokens plus everything before them. Two requests whose first 48 tokens match have <em>identical</em> first three blocks, bit for bit. There is no reason to compute or store them twice.</p>
+<p>Part 4 made the cache a pool of blocks addressed by number. That is exactly what makes sharing trivial: two block tables can hold the same block number. All that is missing is a way to find a block by what is in it.</p>
+
+<figure>
+<svg viewBox="0 0 680 280" role="img" aria-label="Hash table from prefix content to block ids; two requests' block tables point at the same shared blocks">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">block hash table: hash(tokens 0..15) → block 4, hash(tokens 0..31) → block 9, hash(tokens 0..47) → block 2</text>
+  <g font-size="12.5" font-family="IBM Plex Mono, monospace">
+    <text x="10" y="56" fill="var(--model)">req A table: [4, 9, 2, 11, 7]</text>
+    <text x="10" y="80" fill="var(--u2)">req B table: [4, 9, 2, 15]</text>
+    <text x="10" y="104" fill="var(--cache)">req C table: [4, 9, 2, 6, 13, 8]</text>
+  </g>
+  <text x="330" y="56" font-size="12.5" fill="var(--ink2)">← first three entries identical: the shared prefix</text>
+  <text x="330" y="80" font-size="12.5" fill="var(--ink2)">   blocks 4, 9, 2 have ref count 3</text>
+  <text x="330" y="104" font-size="12.5" fill="var(--ink2)">   everything after is private to each request</text>
+  <text x="10" y="150" font-size="13" fill="var(--ink)" font-weight="600">on admit of a new request:</text>
+  <g font-size="12.5" fill="var(--ink2)">
+    <text x="10" y="172">1. hash its prompt block by block, left to right, and look each hash up</text>
+    <text x="10" y="192">2. every hit → point at the existing block, ref count +1, skip those tokens in prefill</text>
+    <text x="10" y="212">3. first miss → stop; everything from here is computed and gets fresh blocks</text>
+    <text x="10" y="232">4. a partial last block is never shared (its hash is not final until it is full)</text>
+  </g>
+  <text x="10" y="266" font-size="13" fill="var(--ink2)">Only whole leading blocks share. With 16-token blocks a 300-token prefix shares 18 blocks and recomputes 12 tokens.</text>
+</svg>
+<figcaption>The hash is of the token ids, so two requests with the same words share even if they arrive hours apart — as long as the blocks are still around.</figcaption>
+</figure>
+
+<p>Three rules complete the design:</p>
+<ul>
+  <li><strong>Hash full blocks only.</strong> The key is the token ids of the block plus the hash of the block before it, so a block is matched only in its exact context. A partial last block is never hashed and never shared.</li>
+  <li><strong>Walk left to right, stop at the first miss.</strong> Every block after the first miss is recomputed, even if some later block would have matched.</li>
+  <li><strong>Zero references does not mean free.</strong> When a request finishes it drops its references, but a block with zero references stays valid in the table and goes on an eviction list. Only when the pool needs memory is the least-recently-used zero-ref block evicted. The cache is a memory of recent prefixes; a system prompt every request uses never reaches the eviction list at all.</li>
+</ul>
+<p>Copy-on-write, which vLLM's first design needed, essentially never arises here: blocks are only appended to, only the last partial block is ever appended to, and a partial block is never shared. It mattered for beam search, where candidates fork from one prefix mid-block.</p>
+
+<div class="key"><p><strong>The idea of Part 5:</strong> identical prefix → identical blocks, so hash the blocks and let block tables share them. Prefill cost drops to the tokens that are actually new, and the cache remembers prefixes across requests until memory is needed.</p></div>
+
+<h2>The experiments</h2>
+<p><strong>5a, simulator.</strong> Part 4's paged allocator plus a hash table, reference counts and an LRU eviction list. Twelve requests that all begin with the same 256-token system prompt, run twice: sharing off, sharing on. Same pool of 4,000 tokens.</p>
+<table>
+<tr><th>sharing</th><th>prefill tokens computed</th><th>mean TTFT</th><th>p95 TTFT</th><th>makespan</th><th>peak pool use</th></tr>
+<tr><td>off</td><td>5,797 of 5,797</td><td>493 ms</td><td>1,574 ms</td><td>6,943 ms</td><td>4,000 — full</td></tr>
+<tr><td>on</td><td>2,981 of 5,797 (51%)</td><td>56 ms</td><td>69 ms</td><td>5,346 ms</td><td>3,024</td></tr>
+</table>
+<p><strong>5b, real GPU.</strong> HuggingFace on the L4, no engine: a long shared manual followed by eight different short questions. A: prefill the manual plus the question every time. B: prefill the manual once, keep its cache, prefill only the question.</p>
+<table>
+<tr><th></th><th>tokens prefilled per request</th><th>mean TTFT</th></tr>
+<tr><td>A: no reuse</td><td>~12,500</td><td>519 ms</td></tr>
+<tr><td>B: reuse the prefix cache</td><td>6–11</td><td>60 ms</td></tr>
+<tr><td colspan="3">8.7× — and the first output token was identical in all eight cases</td></tr>
+</table>
+
+<h2>Reading it</h2>
+<ul>
+  <li><strong>Half the prefill work, 23× lower p95 TTFT.</strong> The token saving is linear: 256 of every prompt. The TTFT saving is not, because with sharing off the 256-token prefix also filled the pool — peak 4,000, every block taken — so later requests queued for memory as well as compute. Sharing removed both pressures at once.</li>
+  <li><strong>Eleven of twelve hit.</strong> The first request pays for the prefix; every request after points at its sixteen blocks. For a fixed system prompt in production the hit rate sits near 100%.</li>
+  <li><strong>Why A is 519 ms, not the 150 ms the Part 1 formula gives.</strong> 2 × 360M × 12,500 ≈ 9 TFLOP, about 150 ms. The rest is attention, which is quadratic in context; at 12,500 tokens its FLOPs exceed the linear part. The formula drops that term because it is negligible below a few thousand tokens. Long-context prefill is where <code>compute = 2 × params × tokens</code> stops being enough.</li>
+  <li><strong>Why B is 60 ms, not 37.</strong> 35 ms of overhead, plus reading the 12,500-token cache (500 MB ÷ 300 GB/s ≈ 1.7 ms), plus attention of ten query tokens over 12,500 keys. The KV term from Part 1 is finally big enough to see.</li>
+  <li><strong>Same first token.</strong> Reuse changes nothing numerically. The K/V for the prefix are the same values whether computed now or an hour ago, which is the entire justification for caching them.</li>
+</ul>
+<p class="small">Honest caveat on 5b: the manual tokenised to 12,521 tokens, past the model's 8,192 context, so the model was reading beyond what it was trained on. The timing comparison holds; a clean rerun at ~6,300 tokens is in the script.</p>
+
+<h2>Where the shared part sits is what matters</h2>
+<p>The hash walk stops at the first miss. So what prefix caching is worth depends not on how much of the prompt is shared but on <em>where</em> the shared part is:</p>
+<table>
+<tr><th>workload</th><th>what is shared, and where</th><th>benefit</th></tr>
+<tr><td>agent loop</td><td>system prompt + tool definitions + every previous call and result, re-sent at the front each step</td><td>huge</td></tr>
+<tr><td>multi-turn chat</td><td>the whole conversation so far, re-sent each turn; grows with turns</td><td>huge</td></tr>
+<tr><td>fixed system prompt + short query</td><td>the system prompt, at the front</td><td>large</td></tr>
+<tr><td>RAG</td><td>the instructions only — retrieved documents sit in the middle and differ per query</td><td>small</td></tr>
+<tr><td>VLM crops, one question each</td><td>the text prefix only — the image is always new</td><td>~20%</td></tr>
+</table>
+<p>Without prefix caching a twenty-turn chat re-prefills its entire history every turn, and cost grows quadratically with the conversation. That case alone is why vLLM turns it on by default.</p>
+
+<h3>A VLM lesson I learned the slow way</h3>
+<p>At Misti we sent person crops to a VLM with a system prompt, the image, and a question. The template put them in that order:</p>
+<pre>as deployed:   [system ~50] [image ~300] [question ~20]   → hit 50,  recompute 320
+reordered:     [system ~50] [question ~20] [image ~300]   → hit 70,  recompute 300</pre>
+<p>Same tokens, different order. The question is the same for every crop, but it sat behind the image — the one part that always differs — so the hash walk stopped before reaching it. Rule: <em>the parts that are always the same go first; the part that always differs goes last.</em> For crops the gain is only ~20% of prefill, because the image is always a miss and the vision encoder runs regardless; the levers that actually move a crop workload are the visual-token budget first, batched prefill second. Where prefix caching does pay for a VLM is several questions about the <em>same</em> image — from the second question on, the image blocks are hits too.</p>
+
+<h2>What this changes</h2>
+<p><strong>The metric is hit rate.</strong> vLLM exposes <code>prefix_cache_hits_total ÷ prefix_cache_queries_total</code>. A near-zero rate on a workload with a shared system prompt means either the shared part is not at the front, or — as I found on the real engine — the prompts are shorter than one block, so there is no full block to hash. Both are prompt-layout problems, not engine problems.</p>
+<p><strong>A real engine does not copy.</strong> The HuggingFace lab had to <code>deepcopy</code> the prefix cache for every request, because an HF cache is one tensor per layer that requests would otherwise append into on top of each other. Under block tables the prefix blocks are shared by reference, every request's private blocks are its own, and nothing is copied. The deepcopy is the cost of not having Part 4.</p>
+<p><strong>Occupancy now includes memory.</strong> Zero-reference blocks waiting on the eviction list count toward <code>gpu_cache_usage_perc</code>. A cache that reads 90% full with a small queue is not necessarily under pressure — it may be remembering.</p>
+
+<figure>
+<svg viewBox="0 0 680 190" role="img" aria-label="Block manager with hash table, ref counts and eviction list added">
+  <rect x="10" y="14" width="660" height="162" rx="10" fill="none" stroke="var(--cache)" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="26" y="38" fill="var(--cache)" font-size="14" font-weight="600">KV memory manager after Step 5</text>
+  <g font-size="12.5" fill="var(--ink)">
+    <rect x="30" y="56" width="140" height="60" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="100" y="78" text-anchor="middle" font-weight="600">block pool</text><text x="100" y="98" text-anchor="middle" fill="var(--ink2)">unchanged</text>
+    <rect x="190" y="56" width="140" height="60" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="260" y="78" text-anchor="middle" font-weight="600">free list</text><text x="260" y="98" text-anchor="middle" fill="var(--ink2)">unchanged</text>
+    <rect x="350" y="56" width="140" height="60" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="420" y="78" text-anchor="middle" font-weight="600" fill="var(--u2)">hash table</text><text x="420" y="98" text-anchor="middle" fill="var(--u2)">prefix hash → block id</text>
+    <rect x="510" y="56" width="140" height="60" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="580" y="78" text-anchor="middle" font-weight="600" fill="var(--u2)">ref counts + LRU</text><text x="580" y="98" text-anchor="middle" fill="var(--u2)">zero-ref → evictable</text>
+    <text x="30" y="148" fill="var(--ink2)">New: two small structures. The scheduler’s admit step now asks “how many leading blocks are hits?” before counting tokens to prefill.</text>
+  </g>
+</svg>
+</figure>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 6 — Record once, replay.</strong> Everything so far changed who is in a trip and where its memory lives. The trip itself is still 35 ms of Python issuing 400 kernel launches for 2 ms of work. Capture the launches once into a CUDA graph and replay it: the same decode trip at batch 8 drops from 42.6 ms to 6.85 ms, against a memory floor of 2.95 ms — a 6.2× speed-up from a hundred lines, and the single most common thing left switched off in production.</p>
+<p class="small">Scripts: <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step05_prefix/lab05a_prefix_sim.py">lab05a_prefix_sim.py</a> (simulator with hash table, ref counts, LRU) and <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step05_prefix/lab05b_prefix_hf.py">lab05b_prefix_hf.py</a> (the same thing by hand in HuggingFace, one GPU, two minutes).</p>
+</div>
+
+</main>
+</body>
+</html>
