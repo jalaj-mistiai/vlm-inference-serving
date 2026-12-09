@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Memory in blocks — Inference Engines from Scratch, Part 4</title>
+<meta name="description" content="Give every request a contiguous slab of KV cache and an L4 serves 3 users with 76% of memory reserved for nothing. Hand out 16-token blocks from a free list and the same pool serves 11, p95 TTFT 5,981 ms → 60 ms. Paged attention, measured. Part 4 of a series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 4</p>
+<h1>Memory in blocks</h1>
+<p class="standfirst">The scheduler from Part 3 needs three things from memory: add a request's cache on admission, grow it by one token per trip, free it on its own when the request finishes. The obvious design — a contiguous slab per request, sized for the worst case — can do all three, and wastes most of the GPU doing it. The fix is a page table, and it is most of vLLM's original throughput gain.</p>
+<p class="byline">Part 4 of a series. Earlier parts: <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">the loop</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">the second user</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part3/">who rides this trip</a>. Simulator again — the question is bookkeeping, not kernels.</p>
+
+<h2>The obvious design, and what it costs</h2>
+<p>In Part 2 the KV cache was one tensor with a batch dimension. A row could not leave without rebuilding the whole thing, so continuous batching needs per-request storage. Before vLLM, every engine did the natural thing: on admission, reserve a contiguous region big enough for the longest sequence the engine allows — <code>max_model_len</code> tokens — and let the request grow into it.</p>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="Contiguous reservation: each request reserves max_model_len, most of it unused">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">contiguous reservation, max_model_len = 2,048 tokens per request</text>
+  <g font-size="12" fill="var(--ink)">
+    <text x="10" y="56">req A</text><text x="10" y="96">req B</text><text x="10" y="136">req C</text>
+  </g>
+  <rect x="60" y="40" width="600" height="24" rx="3" fill="none" stroke="var(--line)"/>
+  <rect x="60" y="40" width="90" height="24" rx="3" fill="var(--cache-soft)" stroke="var(--cache)"/>
+  <rect x="150" y="40" width="510" height="24" rx="3" fill="var(--waste-soft)" stroke="var(--waste)" stroke-dasharray="4 3"/>
+  <text x="105" y="56" text-anchor="middle" font-size="11" fill="var(--cache)">300 used</text>
+  <text x="405" y="56" text-anchor="middle" font-size="11" fill="var(--waste)">1,748 reserved, empty</text>
+  <rect x="60" y="80" width="600" height="24" rx="3" fill="none" stroke="var(--line)"/>
+  <rect x="60" y="80" width="40" height="24" rx="3" fill="var(--cache-soft)" stroke="var(--cache)"/>
+  <rect x="100" y="80" width="560" height="24" rx="3" fill="var(--waste-soft)" stroke="var(--waste)" stroke-dasharray="4 3"/>
+  <text x="80" y="96" text-anchor="middle" font-size="11" fill="var(--cache)">140</text>
+  <rect x="60" y="120" width="600" height="24" rx="3" fill="none" stroke="var(--line)"/>
+  <rect x="60" y="120" width="180" height="24" rx="3" fill="var(--cache-soft)" stroke="var(--cache)"/>
+  <rect x="240" y="120" width="420" height="24" rx="3" fill="var(--waste-soft)" stroke="var(--waste)" stroke-dasharray="4 3"/>
+  <text x="150" y="136" text-anchor="middle" font-size="11" fill="var(--cache)">600 used</text>
+  <text x="10" y="186" font-size="13" fill="var(--ink2)">Three requests hold 6,144 tokens of cache and use 1,040. 83% of the GPU’s KV memory is reserved air.</text>
+  <text x="10" y="208" font-size="13" fill="var(--ink2)">On a 20 GB pool: 500,000 ÷ 2,048 = 244 users, whatever their real lengths. Request D is refused with 80% of memory empty.</text>
+</svg>
+<figcaption>Internal fragmentation: reserved but unused. (There is also external fragmentation — gaps between slabs — but this one is the killer.)</figcaption>
+</figure>
+
+<p>The vLLM paper measured this across HuggingFace and the engines of the time: 60–80% of KV memory held reservations for tokens that would never be generated. The compute was there. The bookkeeping threw it away.</p>
+
+<h2>Pages</h2>
+<p>Operating systems solved exactly this problem in the 1960s. Do not give a process one contiguous slab; cut memory into fixed-size <strong>pages</strong>, hand them out one at a time as the process grows, and keep a <strong>page table</strong> that maps logical position to physical page. Paged attention is that idea applied to the KV cache:</p>
+<ul>
+  <li>The pool is cut into <strong>blocks</strong> of a fixed number of tokens — 16 in the original vLLM.</li>
+  <li>Each request holds a <strong>block table</strong>: a list of block ids. Tokens 0–15 of its context live in the first block on the list, 16–31 in the second, and so on.</li>
+  <li>Admit = take ⌈prompt ÷ 16⌉ blocks from the free list. Grow = take one more block only when the last is full. Finish = return every block to the free list.</li>
+</ul>
+
+<figure>
+<svg viewBox="0 0 680 300" role="img" aria-label="Block tables mapping each request's logical tokens to physical blocks scattered in the pool">
+  <text x="10" y="18" font-size="13" fill="var(--ink2)">physical KV pool: 16 blocks of 16 tokens (256 tokens total)</text>
+  <g stroke="var(--line)" stroke-width="1" font-size="10" text-anchor="middle">
+    <rect x="30" y="30" width="36" height="28" fill="var(--model-soft)"/><text x="48" y="48" fill="var(--model)">A0</text>
+    <rect x="70" y="30" width="36" height="28" fill="var(--u2-soft)"/><text x="88" y="48" fill="var(--u2)">B0</text>
+    <rect x="110" y="30" width="36" height="28" fill="var(--model-soft)"/><text x="128" y="48" fill="var(--model)">A1</text>
+    <rect x="150" y="30" width="36" height="28" fill="var(--paper)"/><text x="168" y="48" fill="var(--ink2)">free</text>
+    <rect x="190" y="30" width="36" height="28" fill="var(--cache-soft)"/><text x="208" y="48" fill="var(--cache)">C0</text>
+    <rect x="230" y="30" width="36" height="28" fill="var(--model-soft)"/><text x="248" y="48" fill="var(--model)">A2</text>
+    <rect x="270" y="30" width="36" height="28" fill="var(--paper)"/><text x="288" y="48" fill="var(--ink2)">free</text>
+    <rect x="310" y="30" width="36" height="28" fill="var(--u2-soft)"/><text x="328" y="48" fill="var(--u2)">B1</text>
+    <rect x="350" y="30" width="36" height="28" fill="var(--paper)"/><text x="368" y="48" fill="var(--ink2)">free</text>
+    <rect x="390" y="30" width="36" height="28" fill="var(--cache-soft)"/><text x="408" y="48" fill="var(--cache)">C1</text>
+    <rect x="430" y="30" width="36" height="28" fill="var(--paper)"/><text x="448" y="48" fill="var(--ink2)">free</text>
+    <rect x="470" y="30" width="36" height="28" fill="var(--paper)"/><text x="488" y="48" fill="var(--ink2)">free</text>
+    <rect x="510" y="30" width="36" height="28" fill="var(--model-soft)"/><text x="528" y="48" fill="var(--model)">A3</text>
+    <rect x="550" y="30" width="36" height="28" fill="var(--paper)"/><text x="568" y="48" fill="var(--ink2)">free</text>
+    <rect x="590" y="30" width="36" height="28" fill="var(--paper)"/><text x="608" y="48" fill="var(--ink2)">free</text>
+    <rect x="630" y="30" width="36" height="28" fill="var(--paper)"/><text x="648" y="48" fill="var(--ink2)">free</text>
+  </g>
+  <g font-size="10" fill="var(--ink2)" text-anchor="middle">
+    <text x="48" y="72">0</text><text x="88" y="72">1</text><text x="128" y="72">2</text><text x="168" y="72">3</text><text x="208" y="72">4</text><text x="248" y="72">5</text><text x="288" y="72">6</text><text x="328" y="72">7</text><text x="368" y="72">8</text><text x="408" y="72">9</text><text x="448" y="72">10</text><text x="488" y="72">11</text><text x="528" y="72">12</text><text x="568" y="72">13</text><text x="608" y="72">14</text><text x="648" y="72">15</text>
+  </g>
+  <text x="10" y="112" font-size="13" fill="var(--ink2)">block tables (what each request holds)</text>
+  <g font-size="13" font-family="IBM Plex Mono, monospace">
+    <text x="30" y="140" fill="var(--model)">req A  (58 tokens):  [0, 2, 5, 12]      last block 10/16 full</text>
+    <text x="30" y="166" fill="var(--u2)">req B  (31 tokens):  [1, 7]             last block 15/16 full → next token takes a free block</text>
+    <text x="30" y="192" fill="var(--cache)">req C  (20 tokens):  [4, 9]</text>
+  </g>
+  <text x="30" y="232" font-size="13" fill="var(--ink2)">Logical token 40 of req A → table[40 ÷ 16 = 2] = block 5, slot 40 mod 16 = 8.</text>
+  <text x="30" y="254" font-size="13" fill="var(--ink2)">Nothing is contiguous. Nothing is padded. When B finishes, blocks 1 and 7 go back to the free list, the others untouched.</text>
+  <text x="30" y="282" font-size="13" fill="var(--ink2)">Waste per request: at most 15 tokens (the unfilled tail of its last block). Average ~8. Under 3%.</text>
+</svg>
+<figcaption>A page table per request. The attention kernel is handed the tables and gathers K/V block by block.</figcaption>
+</figure>
+
+<h3>Life of one request</h3>
+<p>Twenty-token prompt, thirty-token answer, on a pool of eight blocks. Blue is other requests, amber is this one, grey is free.</p>
+
+<figure>
+<svg viewBox="0 0 680 400" role="img" aria-label="Life of one request's KV blocks: admit, grow, finish, preempt">
+  <g font-size="12.5" fill="var(--ink)">
+    <text x="10" y="34" font-weight="600">1 · admit</text><text x="10" y="52" fill="var(--ink2)">needs ⌈(20+1)÷16⌉ = 2 blocks</text>
+    <text x="10" y="124" font-weight="600">2 · decode, token 32</text><text x="10" y="142" fill="var(--ink2)">block 2 full → take one more</text>
+    <text x="10" y="214" font-weight="600">3 · finish, token 50</text><text x="10" y="232" fill="var(--ink2)">EOS → return all three</text>
+    <text x="10" y="304" font-weight="600">3′ · preempt instead</text><text x="10" y="322" fill="var(--ink2)">needed a block, free = 0</text>
+  </g>
+  <g stroke="var(--line)" stroke-width="1">
+    <rect x="220" y="24" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="258" y="24" width="34" height="26" rx="3" fill="var(--cache-soft)"/><rect x="296" y="24" width="34" height="26" rx="3" fill="var(--cache-soft)"/><rect x="334" y="24" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="372" y="24" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="410" y="24" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="448" y="24" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="486" y="24" width="34" height="26" rx="3" fill="var(--paper)"/>
+    <rect x="220" y="114" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="258" y="114" width="34" height="26" rx="3" fill="var(--cache-soft)"/><rect x="296" y="114" width="34" height="26" rx="3" fill="var(--cache-soft)"/><rect x="334" y="114" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="372" y="114" width="34" height="26" rx="3" fill="var(--cache-soft)"/><rect x="410" y="114" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="448" y="114" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="486" y="114" width="34" height="26" rx="3" fill="var(--paper)"/>
+    <rect x="220" y="204" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="258" y="204" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="296" y="204" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="334" y="204" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="372" y="204" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="410" y="204" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="448" y="204" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="486" y="204" width="34" height="26" rx="3" fill="var(--paper)"/>
+    <rect x="220" y="294" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="258" y="294" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="296" y="294" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="334" y="294" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="372" y="294" width="34" height="26" rx="3" fill="var(--paper)"/><rect x="410" y="294" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="448" y="294" width="34" height="26" rx="3" fill="var(--model-soft)"/><rect x="486" y="294" width="34" height="26" rx="3" fill="var(--model-soft)"/>
+  </g>
+  <g font-size="12" fill="var(--ink2)">
+    <text x="540" y="34">table B = [1, 2]</text><text x="540" y="50">free = 5</text>
+    <text x="540" y="124">table B = [1, 2, 4]</text><text x="540" y="140">free = 4 (A took 3)</text>
+    <text x="540" y="214">table B = gone</text><text x="540" y="230">free = 6, nothing moved</text>
+    <text x="540" y="304">same return, mid-answer</text><text x="540" y="320">B → front of queue</text>
+    <text x="10" y="372">Blocks are never adjacent and never need to be. Growth is one block at a time, only when the last is full.</text>
+    <text x="10" y="390">Finish and preempt are the same memory operation; preempt also throws away B’s progress. Contiguous would have held 64 blocks for B from admit to finish.</text>
+  </g>
+</svg>
+<figcaption>The scheduler’s “is there room?” is just free ≥ blocks needed.</figcaption>
+</figure>
+
+<p>Finish and preempt are the same memory operation: push the blocks back. Preempt additionally throws the request's progress away and puts it at the front of the queue, to be prefilled again later. Part 3's "is there room?" is now literally <code>len(free_list) ≥ blocks_needed</code>.</p>
+
+<h3>How attention reads through it</h3>
+<p>Ordinary attention reads K and V as one contiguous tensor. The paged kernel instead takes each request's block table and, for every entry, fetches those 16 tokens' K and V from wherever they physically sit — one extra indirection per block, negligible against the memory read itself. That kernel, PagedAttention, was vLLM's actual contribution; the block manager and the scheduler are what it unlocked.</p>
+
+<div class="key"><p><strong>The idea of Part 4:</strong> memory is handed out in fixed blocks as a request grows and returned when it finishes, so the cache holds only tokens that exist. Waste per request is at most one partly-filled block — under 3% — instead of a worst-case reservation.</p></div>
+
+<h2>The experiment</h2>
+<p>Part 3's continuous scheduler with one addition: a finite KV pool, and the scheduler asks memory before admitting. Two memory managers with the same four-method interface — <code>can_admit / admit / grow / free</code> — run the same twelve requests. The pool is deliberately tiny so that memory, not the seat cap, is the limit.</p>
+<table>
+<tr><th style="width:140px">Setup</th><th></th></tr>
+<tr><td>Pool</td><td>4,000 tokens of KV (160 MB at 40 KB per token)</td></tr>
+<tr><td>Requests</td><td>Part 3's twelve: arrivals over 1.3 s, prompts 35–363, answers 15–115; seat cap 12</td></tr>
+<tr><td>Contiguous</td><td>reserves <code>max_model_len = 1,024</code> tokens per request → at most 3 fit</td></tr>
+<tr><td>Paged</td><td>16-token blocks; admit ⌈prompt ÷ 16⌉, grow one at a time, free on finish; preempt when no block is left</td></tr>
+</table>
+
+<h2>What came out</h2>
+<table>
+<tr><th></th><th>p95 TTFT</th><th>mean latency</th><th>makespan</th><th>peak concurrent</th><th>reserved but unused</th><th>preemptions</th></tr>
+<tr><td>contiguous</td><td>5,981 ms</td><td>5,440 ms</td><td>11,298 ms</td><td>3</td><td>76%</td><td>0</td></tr>
+<tr><td>paged</td><td>60 ms</td><td>2,592 ms</td><td>5,314 ms</td><td>11</td><td>3%</td><td>0</td></tr>
+</table>
+<p>Same pool, same requests, same scheduler, same price per trip. Three users at a time against eleven.</p>
+
+<h2>Reading it</h2>
+<ul>
+  <li><strong>Nothing got faster.</strong> Memory stopped being spent on reservations. Contiguous held 3 × 1,024 = 3,072 tokens of slab while the three requests used about 700 — that is the 76%. Paged held only what existed.</li>
+  <li><strong>p95 TTFT 5,981 → 60 ms</strong> is Part 3's "queue growing, cache full" case fixed from the other side: not by lowering <code>max_model_len</code>, but by not reserving it at all. Under paging the seat cap was never reached and memory never ran out, so almost every arrival was admitted on the next trip.</li>
+  <li><strong>Peak 11, pool never full.</strong> At the busiest moment eleven requests held about 2,700 of the 4,000 tokens; a third of the pool was still free. Arrivals and the cap set the peak, not memory. Halve the pool to 2,000 tokens and the preemption counter starts moving — that is the exercise in the lab script.</li>
+  <li><strong>The 3% is the half-empty last block.</strong> About 8 tokens per request × 11 requests ≈ 90 tokens of 2,700. Under one block each, as the arithmetic says.</li>
+</ul>
+
+<h2>The same arithmetic on a real card</h2>
+<pre>L4, 20 GB of KV at 40 KB / token            = 500,000 tokens of cache
+
+contiguous, max_model_len 2,048             =   244 users, whatever their real lengths
+paged, average context 300 tokens           = 1,667 users — then compute is the cap, not memory</pre>
+<p>For a workload like the one I ran at Misti — a person crop plus a short question, about 300 tokens of context per request — that last line is the whole story: memory stops deciding users-per-card. The compute crossover from Part 1 decides it.</p>
+<p>And in a real engine the first thing the start-up log tells you is this pool. vLLM on the same L4 reports <code>Available KV cache memory: 21.08 GiB</code>, then the number of blocks it carved and <code>Maximum concurrency for 2,048 tokens per request: 247×</code> — the contiguous worst case, printed as a ceiling. The metric <code>gpu_cache_usage_perc</code> is blocks in use ÷ blocks carved. Part 3's dashboard is this allocator, read from outside.</p>
+
+<div class="key"><p><strong>The engine did not get faster; it stopped lying to itself about memory.</strong> Blocks turn "how many users fit" from a reservation count into a real count, and that single change is most of the throughput gain vLLM reported over the engines before it.</p></div>
+
+<h2>What this changes</h2>
+<p><strong>The memory manager is the scheduler's partner, not its servant.</strong> Every decision in Part 3 now has a concrete test: admit if <code>free ≥ ⌈prompt ÷ 16⌉ + margin</code>; grow if the last block is full and a free one exists; preempt when it does not. The preemption counter you watch in production is this allocator saying no.</p>
+<p><strong>Block tables make sharing free.</strong> Two requests whose first 40 tokens are identical — the same system prompt — can point their first block-table entries at the <em>same physical blocks</em>. Give each block a reference count; whoever writes into it first gets a private copy. Nothing in the kernel changes. That is prefix caching, and it falls out of the page table for nothing — which is the next part.</p>
+
+<figure>
+<svg viewBox="0 0 680 200" role="img" aria-label="Engine state after step 4: block manager with free list and block tables">
+  <rect x="10" y="14" width="660" height="172" rx="10" fill="none" stroke="var(--cache)" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="26" y="38" fill="var(--cache)" font-size="14" font-weight="600">KV memory manager (the scheduler’s partner)</text>
+  <g font-size="12.5" fill="var(--ink)">
+    <rect x="30" y="56" width="180" height="64" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="120" y="78" text-anchor="middle" font-weight="600">block pool</text><text x="120" y="96" text-anchor="middle" fill="var(--ink2)">num_gpu_blocks × 16 tokens</text><text x="120" y="110" text-anchor="middle" fill="var(--ink2)">one big tensor, allocated once</text>
+    <rect x="250" y="56" width="180" height="64" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="340" y="78" text-anchor="middle" font-weight="600">free list</text><text x="340" y="96" text-anchor="middle" fill="var(--ink2)">block ids not in use</text><text x="340" y="110" text-anchor="middle" fill="var(--ink2)">len(free) = “is there room?”</text>
+    <rect x="470" y="56" width="180" height="64" rx="6" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="560" y="78" text-anchor="middle" font-weight="600">block tables</text><text x="560" y="96" text-anchor="middle" fill="var(--ink2)">per request: [ids]</text><text x="560" y="110" text-anchor="middle" fill="var(--ink2)">+ ref count per block</text>
+    <text x="30" y="150" fill="var(--ink2)">admit → pop blocks · grow → pop one · finish → push back · preempt → push back + re-queue</text>
+    <text x="30" y="172" fill="var(--ink2)">The model is unchanged; its attention kernel takes block tables instead of a contiguous K/V.</text>
+  </g>
+</svg>
+</figure>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 5 — The prompt you already paid for.</strong> Every request in a chat product starts with the same system prompt; every camera in a video product starts with the same instructions. Hash each full block on its contents, keep finished blocks around with a reference count, and a new request skips prefill for every block it matches: p95 TTFT 1,574 ms → 69 ms in the simulator, 519 → 60 ms on the real model, and half the prefill tokens never computed.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step04_blocks/lab04a_block_sim.py">lab04a_block_sim.py</a> — two allocators behind one interface, the Part 3 scheduler on top, a pool-usage plot out. Shrink <code>POOL_TOKENS</code> and watch preemptions appear.</p>
+</div>
+
+</main>
+</body>
+</html>
