@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Meet the real engine — Inference Engines from Scratch, Part 9</title>
+<meta name="description" content="Eight toys, one per box. Now run vLLM on the same model and the same L4, read its start-up log as Parts 1–8 replaying in order, and measure: 4.26 ms per decode trip at 8 users, 4.56 at 32, against a hand-built 6.85 and a 2.95 ms floor. Where every box lives in the code, every knob by its real name, and the one line to keep. Part 9 of a series.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 9</p>
+<h1>Meet the real engine</h1>
+<p class="standfirst">Eight parts, eight toys: a loop, a batch, a scheduler, a block pool, a hash table, a CUDA graph, a quantisation sum, a draft model. None of it was vLLM. All of it is <em>in</em> vLLM. This part runs the real engine on the same model and the same card, reads its start-up log as the series replaying in order, finds each box in the code, and measures what production kernels add.</p>
+<p class="byline">Part 9 of a series. Earlier: <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part1/">the loop</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part2/">the second user</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part3/">who rides this trip</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part4/">memory in blocks</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part5/">the prompt you already paid for</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part6/">record once, replay</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part7/">fewer bytes</a>, <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/part8/">guess, then check</a>.</p>
+
+<h2>The map</h2>
+<p>vLLM's V1 engine, with every box labelled by the part of this series that built its toy. The scheduler and the KV manager are the two blocks Part 3 called the heart; the model runner is Parts 1, 2 and 6 fused.</p>
+
+<figure>
+<svg viewBox="0 0 680 330" role="img" aria-label="vLLM architecture with each box labelled by the step that built its toy version">
+  <defs><marker id="m9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink2)"/></marker></defs>
+  <g font-size="12.5">
+    <rect x="20" y="30" width="150" height="56" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="95" y="52" text-anchor="middle" font-weight="600" fill="var(--ink)">API server</text>
+    <text x="95" y="70" text-anchor="middle" fill="var(--ink2)">OpenAI-compatible</text>
+    <rect x="200" y="30" width="150" height="56" rx="8" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="1.5"/>
+    <text x="275" y="52" text-anchor="middle" font-weight="600" fill="var(--u2)">Scheduler</text>
+    <text x="275" y="70" text-anchor="middle" fill="var(--u2)">step 3</text>
+    <rect x="380" y="30" width="150" height="56" rx="8" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="1.5"/>
+    <text x="455" y="52" text-anchor="middle" font-weight="600" fill="var(--cache)">KVCacheManager</text>
+    <text x="455" y="70" text-anchor="middle" fill="var(--cache)">steps 4, 5</text>
+    <rect x="200" y="130" width="150" height="56" rx="8" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+    <text x="275" y="152" text-anchor="middle" font-weight="600" fill="var(--model)">GPUModelRunner</text>
+    <text x="275" y="170" text-anchor="middle" fill="var(--model)">steps 1, 2, 6</text>
+    <rect x="380" y="130" width="150" height="56" rx="8" fill="var(--model-soft)" stroke="var(--model)" stroke-width="1.5"/>
+    <text x="455" y="152" text-anchor="middle" font-weight="600" fill="var(--model)">attention kernels</text>
+    <text x="455" y="170" text-anchor="middle" fill="var(--model)">paged, FlashAttention</text>
+    <rect x="20" y="130" width="150" height="56" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="95" y="152" text-anchor="middle" font-weight="600" fill="var(--ink)">quant config</text>
+    <text x="95" y="170" text-anchor="middle" fill="var(--ink2)">step 7</text>
+    <rect x="200" y="230" width="150" height="56" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="275" y="252" text-anchor="middle" font-weight="600" fill="var(--ink)">spec-decode proposer</text>
+    <text x="275" y="270" text-anchor="middle" fill="var(--ink2)">step 8</text>
+    <rect x="380" y="230" width="150" height="56" rx="8" fill="var(--paper)" stroke="var(--ink2)"/>
+    <text x="455" y="252" text-anchor="middle" font-weight="600" fill="var(--ink)">/metrics</text>
+    <text x="455" y="270" text-anchor="middle" fill="var(--ink2)">queue, KV %, preemptions</text>
+  </g>
+  <g stroke="var(--ink2)" stroke-width="1.5" fill="none" marker-end="url(#m9)">
+    <line x1="170" y1="58" x2="198" y2="58"/><line x1="350" y1="58" x2="378" y2="58"/>
+    <line x1="275" y1="86" x2="275" y2="128"/><line x1="350" y1="158" x2="378" y2="158"/>
+    <line x1="275" y1="186" x2="275" y2="228"/>
+  </g>
+  <text x="20" y="316" font-size="12.5" fill="var(--ink2)">One process, one loop: scheduler decides → runner executes one trip → sampler → scheduler again. Exactly your Step 3 diagram.</text>
+</svg>
+<figcaption>The V1 engine. The scheduler and the KV manager are the two blocks you called the heart in Step 3; the runner is Steps 1, 2 and 6 fused.</figcaption>
+</figure>
+
+<table>
+<tr><th>part</th><th>where it lives in vLLM</th><th>what to look for</th></tr>
+<tr><td>3 · continuous batching</td><td><code>vllm/v1/core/sched/scheduler.py</code></td><td><code>schedule()</code>: the per-trip loop. Running requests first, then waiting ones admitted while the token budget and free blocks last. Chunked prefill is just the budget running out mid-prompt. Preemption is in the same function.</td></tr>
+<tr><td>4 · paged KV</td><td><code>vllm/v1/core/block_pool.py</code>, <code>kv_cache_manager.py</code></td><td>a free-block queue, <code>allocate_slots()</code> taking ⌈tokens ÷ block_size⌉, <code>free()</code> returning them</td></tr>
+<tr><td>5 · prefix caching</td><td><code>vllm/v1/core/kv_cache_utils.py</code></td><td><code>hash_block_tokens()</code>: hash of (parent hash, block tokens); the cached-block map and LRU queue in <code>block_pool.py</code></td></tr>
+<tr><td>1, 2, 6 · trip, batch, graphs</td><td><code>vllm/v1/worker/gpu_model_runner.py</code></td><td><code>execute_model()</code> builds the flat token list and block tables; <code>capture_model()</code> records graphs for a set of batch sizes at start-up</td></tr>
+<tr><td>7 · quantisation</td><td><code>vllm/model_executor/layers/quantization/</code></td><td>one directory per method; each replaces the linear layer's matmul. KV dtype is a separate flag that reaches the attention backend</td></tr>
+<tr><td>8 · speculation</td><td><code>vllm/v1/spec_decode/</code></td><td>proposers — n-gram, EAGLE, draft model — and the rejection sampler beside the ordinary one</td></tr>
+</table>
+<p>Paths drift between releases. <code>grep -rn "class Scheduler" vllm/v1</code> finds the first one in seconds, and the rest are next to it.</p>
+
+<h2>Reading the start-up log</h2>
+<p>The first thing the real engine does is replay the series. Here is <code>vllm serve HuggingFaceTB/SmolLM2-360M-Instruct --max-model-len 2048</code> on the L4, 134 seconds from launch to listening, read phase by phase against the log it printed:</p>
+
+<figure>
+<svg viewBox="0 0 680 470" width="680" height="470" aria-label="Five start-up phases with log evidence">
+  <line x1="40" y1="40" x2="40" y2="440" stroke="var(--line)" stroke-width="2"/>
+  <g>
+    <circle cx="40" cy="60" r="6" fill="var(--model)"/>
+    <rect x="60" y="30" width="180" height="60" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.8"/>
+    <text x="70" y="52" font-size="13.5" font-weight="600" fill="var(--ink)">1 · Load weights</text>
+    <text x="70" y="72" font-size="12" fill="var(--ink2)">19:47:57 → 19:48:00 · 3.3 s</text>
+    <text x="256" y="48" font-size="12.5" fill="var(--ink)">Model loading took 0.67 GiB</text>
+    <text x="256" y="66" font-size="12" fill="var(--ink2)">qkv fused · gate_up fused · 32 × FLASH_ATTN · bf16</text>
+    <text x="256" y="84" font-size="12" fill="var(--model)">→ Step 1 · your 720 MB</text>
+  </g>
+  <g>
+    <circle cx="40" cy="145" r="6" fill="var(--model)"/>
+    <rect x="60" y="115" width="180" height="60" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.8"/>
+    <text x="70" y="137" font-size="13.5" font-weight="600" fill="var(--ink)">2 · Compile kernels</text>
+    <text x="70" y="157" font-size="12" fill="var(--ink2)">19:48:00 → 19:49:58 · 118 s</text>
+    <text x="256" y="133" font-size="12.5" fill="var(--ink)">torch.compile 13.4 s (cached next start)</text>
+    <text x="256" y="151" font-size="12" fill="var(--ink2)">FlashInfer JIT sampling ≈105 s — the g++ compile, first run only</text>
+    <text x="256" y="169" font-size="12" fill="var(--model)">→ Step 6 · the compile your lab06 had to skip</text>
+  </g>
+  <g>
+    <circle cx="40" cy="230" r="6" fill="var(--cache)"/>
+    <rect x="60" y="200" width="180" height="60" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="0.8"/>
+    <text x="70" y="222" font-size="13.5" font-weight="600" fill="var(--ink)">3 · Carve the KV pool</text>
+    <text x="70" y="242" font-size="12" fill="var(--ink2)">19:49:58 → 19:50:14</text>
+    <text x="256" y="218" font-size="12.5" fill="var(--ink)">22.03 − 0.79 − 0.17 − 0.44 → 19.31 GiB for KV</text>
+    <text x="256" y="236" font-size="12" fill="var(--ink2)">7,910 blocks · 506,240 tokens · 247.19× at 2,048</text>
+    <text x="256" y="254" font-size="12" fill="var(--cache)">→ Step 4 · block pool, free list</text>
+  </g>
+  <g>
+    <circle cx="40" cy="315" r="6" fill="var(--model)"/>
+    <rect x="60" y="285" width="180" height="60" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.8"/>
+    <text x="70" y="307" font-size="13.5" font-weight="600" fill="var(--ink)">4 · Capture CUDA graphs</text>
+    <text x="70" y="327" font-size="12" fill="var(--ink2)">19:50:06 · 6 s · 0.44 GiB</text>
+    <text x="256" y="303" font-size="12.5" fill="var(--ink)">35 FULL + 51 PIECEWISE graphs</text>
+    <text x="256" y="321" font-size="12" fill="var(--ink2)">one full graph per batch bucket 1, 2, 4, 8, 16, 24, 32 …</text>
+    <text x="256" y="339" font-size="12" fill="var(--model)">→ Step 6 · your capture_model(), × 35</text>
+  </g>
+  <g>
+    <circle cx="40" cy="400" r="6" fill="var(--u2)"/>
+    <rect x="60" y="370" width="180" height="60" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="0.8"/>
+    <text x="70" y="392" font-size="13.5" font-weight="600" fill="var(--ink)">5 · Listen on :8000</text>
+    <text x="70" y="412" font-size="12" fill="var(--ink2)">19:50:16 · startup complete</text>
+    <text x="256" y="388" font-size="12.5" fill="var(--ink)">APIServer pid 1814 owns the routes</text>
+    <text x="256" y="406" font-size="12" fill="var(--ink2)">/v1/chat/completions · /v1/completions · /metrics · /health</text>
+    <text x="256" y="424" font-size="12" fill="var(--u2)">→ Step 3 · scheduler loop spins, queue empty</text>
+  </g>
+</svg>
+<figcaption>Of the 134 s, 105 s was a one-time compile. Second start on this box: expect ≈ 25 s.</figcaption>
+</figure>
+
+<p><strong>Phase 1</strong> — the line that matters is <code>Fused: q_proj + k_proj + v_proj → qkv_proj</code>. In the HuggingFace model every attention layer runs three matmuls on the same input. Each is a kernel launch — the 0.09 ms from Part 1. vLLM glues the three weight matrices side by side, runs one matmul and slices the output; same numbers, one launch instead of three. <code>gate_proj + up_proj</code> is the same trick in the MLP. Across 32 layers that is 96 launches gone before anything is recorded — Part 6's problem, attacked by rewriting the model rather than replaying it.</p>
+<p><strong>Phase 2</strong> — two compiles. <code>torch.compile</code> (13.4 s) traces the forward once and welds chains of small elementwise kernels — norm, residual add, rotary, activation — into single generated ones: fewer launches <em>and</em> fewer bytes moved. It is the step my own Part 6 lab could not do on HuggingFace's model; vLLM does it on its own rewrite. Then FlashInfer compiles its sampling kernel from CUDA source for this exact GPU (<code>sm_89</code>) — 105 of the 134 seconds, first run only, cached to disk.</p>
+<p><strong>Phase 3</strong> — the budget, in one log line:</p>
+
+<figure>
+<svg viewBox="0 0 680 150" width="680" height="150" aria-label="GPU memory budget at start-up">
+  <rect x="20" y="30" width="640" height="36" fill="none" stroke="var(--line)"/>
+  <rect x="20" y="30" width="23" height="36" fill="var(--model)"/>
+  <rect x="43" y="30" width="5" height="36" fill="var(--waste)"/>
+  <rect x="48" y="30" width="13" height="36" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.6"/>
+  <rect x="61" y="30" width="561" height="36" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="0.8"/>
+  <rect x="622" y="30" width="38" height="36" fill="var(--code)"/>
+  <text x="341" y="53" font-size="13.5" font-weight="600" text-anchor="middle" fill="var(--ink)">KV pool · 19.31 GiB · 7,910 blocks · 506,240 tokens</text>
+  <line x1="31" y1="66" x2="31" y2="92" stroke="var(--ink2)" stroke-width="0.6"/>
+  <text x="24" y="106" font-size="12" fill="var(--ink2)">weights + non-torch 0.79</text>
+  <line x1="45" y1="66" x2="150" y2="124" stroke="var(--ink2)" stroke-width="0.6"/>
+  <text x="154" y="128" font-size="12" fill="var(--ink2)">peak activation 0.17</text>
+  <line x1="54" y1="66" x2="300" y2="92" stroke="var(--ink2)" stroke-width="0.6"/>
+  <text x="304" y="106" font-size="12" fill="var(--ink2)">CUDA graph buffers 0.44 (Step 6 static tensors × 35)</text>
+  <line x1="641" y1="66" x2="641" y2="92" stroke="var(--ink2)" stroke-width="0.6"/>
+  <text x="656" y="106" font-size="12" fill="var(--ink2)" text-anchor="end">torch reserve ≈1.3</text>
+  <text x="20" y="20" font-size="12" fill="var(--ink2)">0</text>
+  <text x="660" y="20" font-size="12" fill="var(--ink2)" text-anchor="end">22.03 GiB usable (gpu_memory_utilization = 1.0 in this build)</text>
+</svg>
+<figcaption>The pool is whatever is left after the fixed costs. That is why <code>--max-model-len</code>, quantisation (smaller weights, fp8 KV) and <code>--enforce-eager</code> (no graph buffers) all change “Maximum concurrency”.</figcaption>
+</figure>
+
+<p>Part 4's pool, carved from what is left: 22.03 GiB usable, minus 0.79 for weights and CUDA context, 0.17 for the measured activation peak, 0.44 for graph buffers, a slice for the allocator — <strong>19.31 GiB, 7,910 blocks, 506,240 tokens</strong>. Two things in that line are worth checking by hand. 506,240 ÷ 7,910 = 64: this build chose 64-token blocks, not the 16 of the original paper. And 506,240 ÷ 2,048 = 247.19, which the log prints as <code>Maximum concurrency for 2,048 tokens per request</code> — Part 4's contiguous worst case, reported as a ceiling.</p>
+<p><strong>Phase 4</strong> — <code>Capturing CUDA graphs (FULL): 35/35 … 6 secs, 0.44 GiB</code>. Part 6's <code>capture_model()</code>, thirty-five times, one per batch-size bucket; the 0.44 GiB is the static buffers.</p>
+<p><strong>Phase 5</strong> — the routes. Note the two process ids that run through the whole log:</p>
+
+<figure>
+<svg viewBox="0 0 680 250" width="680" height="250" aria-label="API server and engine core processes">
+  <defs><marker id="ar9" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="var(--ink2)" stroke-width="1.4"/></marker></defs>
+  <rect x="20" y="70" width="110" height="56" rx="6" fill="var(--paper)" stroke="var(--line)"/>
+  <text x="75" y="94" font-size="13.5" font-weight="600" text-anchor="middle" fill="var(--ink)">client</text>
+  <text x="75" y="112" font-size="12" text-anchor="middle" fill="var(--ink2)">lab09a, N streams</text>
+  <rect x="170" y="40" width="200" height="120" rx="6" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="0.8"/>
+  <text x="270" y="62" font-size="13.5" font-weight="600" text-anchor="middle" fill="var(--ink)">APIServer · pid 1814</text>
+  <text x="270" y="84" font-size="12" text-anchor="middle" fill="var(--ink2)">HTTP routes · tokenise</text>
+  <text x="270" y="102" font-size="12" text-anchor="middle" fill="var(--ink2)">queue in · stream out</text>
+  <text x="270" y="120" font-size="12" text-anchor="middle" fill="var(--ink2)">detokenise · /metrics</text>
+  <text x="270" y="146" font-size="11.5" text-anchor="middle" fill="var(--u2)">never inside a trip</text>
+  <rect x="410" y="40" width="250" height="120" rx="6" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.8"/>
+  <text x="535" y="62" font-size="13.5" font-weight="600" text-anchor="middle" fill="var(--ink)">EngineCore · pid 1882</text>
+  <text x="535" y="84" font-size="12" text-anchor="middle" fill="var(--ink2)">schedule() → who rides this trip</text>
+  <text x="535" y="102" font-size="12" text-anchor="middle" fill="var(--ink2)">forward (prefill or decode)</text>
+  <text x="535" y="120" font-size="12" text-anchor="middle" fill="var(--ink2)">sample → next token ids</text>
+  <text x="535" y="146" font-size="11.5" text-anchor="middle" fill="var(--model)">one trip per loop, Step 3</text>
+  <rect x="410" y="185" width="250" height="40" rx="6" fill="var(--cache-soft)" stroke="var(--cache)" stroke-width="0.8"/>
+  <text x="535" y="210" font-size="12.5" text-anchor="middle" fill="var(--ink)">L4 · weights 0.67 GiB · KV pool 19.31 GiB · 35 graphs</text>
+  <line x1="130" y1="90" x2="166" y2="90" stroke="var(--ink2)" stroke-width="1.2" marker-end="url(#ar9)"/>
+  <line x1="166" y1="110" x2="130" y2="110" stroke="var(--ink2)" stroke-width="1.2" marker-end="url(#ar9)"/>
+  <line x1="370" y1="90" x2="406" y2="90" stroke="var(--ink2)" stroke-width="1.2" marker-end="url(#ar9)"/>
+  <line x1="406" y1="110" x2="370" y2="110" stroke="var(--ink2)" stroke-width="1.2" marker-end="url(#ar9)"/>
+  <line x1="535" y1="160" x2="535" y2="181" stroke="var(--ink2)" stroke-width="1.2" marker-end="url(#ar9)"/>
+  <text x="148" y="82" font-size="11" text-anchor="middle" fill="var(--ink2)">text</text>
+  <text x="148" y="124" font-size="11" text-anchor="middle" fill="var(--ink2)">chunks</text>
+  <text x="388" y="82" font-size="11" text-anchor="middle" fill="var(--ink2)">ids</text>
+  <text x="388" y="124" font-size="11" text-anchor="middle" fill="var(--ink2)">ids</text>
+</svg>
+<figcaption>Request path: HTTP → tokenise → queue → <code>schedule()</code> → one forward → sample → detokenise → stream a chunk. Tokenising lives in the other process, so it never lengthens a trip.</figcaption>
+</figure>
+
+<h3>Two things that went wrong before any of that</h3>
+<p>The first launch did not get as far as phase 1. <code>Failed to initialize NVML: Driver/library version mismatch</code> — an unattended package upgrade had replaced the user-space driver while the old kernel module was still loaded; only a reboot reloads it. Fleets pin the driver package for exactly this reason. The second launch died in phase 2 with <code>cannot execute 'cc1plus'</code>: FlashInfer needs <code>g++</code> to compile its kernels, and the VM had <code>gcc</code> only. Neither is a vLLM bug. Both are the GPU box, and both are the first thing to check when "the server won't start".</p>
+
+<h2>The knobs, by their real names</h2>
+<p>Part 3 called them seats, budget, reservation and pool. Here they are as flags, with what each one is inside:</p>
+<table>
+<tr><th>flag</th><th>inside</th><th>Part 3 name</th></tr>
+<tr><td><code>--max-num-seqs</code></td><td>rows per trip, checked in <code>schedule()</code></td><td>seats</td></tr>
+<tr><td><code>--max-num-batched-tokens</code></td><td>tokens per trip; chunked prefill falls out of it</td><td>work cap</td></tr>
+<tr><td><code>--max-model-len</code></td><td>the longest any one sequence may get</td><td>reservation</td></tr>
+<tr><td><code>--gpu-memory-utilization</code></td><td>fraction of VRAM; the pool is this minus weights, activation peak and graph buffers</td><td>the pool</td></tr>
+<tr><td><code>--enable-prefix-caching</code></td><td>on by default; Part 5's hash table</td><td>—</td></tr>
+<tr><td><code>--kv-cache-dtype fp8</code></td><td>halves bytes per block</td><td>Part 7, cache knob</td></tr>
+<tr><td><code>--quantization awq | gptq | fp8</code></td><td>the weight method</td><td>Part 7, weight knob</td></tr>
+<tr><td><code>--enforce-eager</code></td><td>skips phase 4; the launch overhead comes back</td><td>Part 6, off</td></tr>
+<tr><td><code>--speculative-config</code></td><td>draft model, n-gram or EAGLE</td><td>Part 8</td></tr>
+</table>
+<p>Two of them get confused for each other often enough to spell out. <code>max_model_len</code> is a limit on a <em>sequence</em>: prompt plus everything generated, for one request. <code>max_num_batched_tokens</code> is a limit on a <em>trip</em>: the sum of tokens from every row riding it — one per decoding row, a chunk per prefilling row — and the engine flattens them into a single <code>[T]</code> tensor, no padding. One is how long a row can be; the other is how much a trip can do. Neither has to be bigger than the other. And every knob here is a launch flag: the pool is carved once, and nothing re-carves it under traffic. Preemption is the only thing that responds at run time; the counter is what you watch.</p>
+<pre>vllm:num_requests_waiting          queue depth
+vllm:num_requests_running          seats in use
+vllm:gpu_cache_usage_perc          blocks in use ÷ blocks carved (cached-but-free count)
+vllm:num_preemptions_total         the counter to watch
+vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total     hit rate
+vllm:time_to_first_token_seconds, vllm:time_per_output_token_seconds</pre>
+
+<h2>The measurement</h2>
+<p>A stdlib-only client: N concurrent streaming requests, TTFT and time-per-output-token measured from the stream, three rounds each. Prompts of about 40 tokens.</p>
+<table>
+<tr><th></th><th>8 users · 64 tokens</th><th>32 users · 128 tokens</th></tr>
+<tr><td>TTFT p50 / p95</td><td>40–44 / 45 ms</td><td>86–99 / 101 ms</td></tr>
+<tr><td>TPOT p50 / p95</td><td><strong>4.26 / 4.27 ms</strong></td><td><strong>4.56 / 4.81 ms</strong></td></tr>
+<tr><td>tokens / s</td><td>1,550–1,580</td><td>4,760–4,920</td></tr>
+<tr><td>preemptions</td><td>0</td><td>0</td></tr>
+<tr><td>prefix cache hits / queries</td><td>0 / 1,024</td><td>0 / 5,000</td></tr>
+</table>
+
+<h2>Reading it</h2>
+<p><strong>One decode trip at eight rows: 4.26 ms.</strong> The same trip, measured four ways across this series: 42 ms eager (Part 2), 6.85 ms with a hand-captured graph (Part 6), 2.95 ms memory floor (Part 7), and now vLLM at 4.26. Production kernels land 1.6× faster than my graph and 1.3 ms above the floor.</p>
+<p><strong>Eight to thirty-two rows costs 0.3 ms.</strong> Part 2's finding, reproduced in the real engine. Run the trip formula on it: memory bar = (720 MB + rows × tokens-per-row × 41 KB) ÷ 300 GB/s gives about 2.4 ms at 8 rows and 2.8 at 32 — a predicted slope of +0.37 ms, measured +0.30. The intercept is a constant ≈1.8 ms at both batch sizes: per-trip fixed cost the formula does not model — attention-kernel overhead, sampling, graph launch, scheduler Python between trips. That is where the floor from Part 6 comes from, and the next thing to attack if TPOT ever matters.</p>
+<p><strong>Throughput 1,550 → 4,800 tokens/s</strong>, 3.1× for 4× the users. The gap from linear is TTFT, which more than doubled: 32 prompts prefill in the same trip, and prefill is the compute-bound part.</p>
+<p><strong>Zero prefix-cache hits in 6,024 queries, with identical prompts.</strong> Not a bug — the block-size sum above. Only full blocks are hashed, this build's block is 64 tokens, and the prompts are about 40. A prompt shorter than one block can never hit. On a real workload this is the first thing to check when the hit rate reads zero: not the engine, the prompt length against the block size.</p>
+
+<div class="key"><p><strong>The one line to keep: decode is memory-bound, so an idle seat is wasted bandwidth — fill the batch before you buy a GPU.</strong> A decode trip costs the same whether 8 or 32 users ride it, because the trip is paid for by reading the weights once; the users only add KV on top. More concurrency is nearly free throughput until KV reads grow to the size of the weight read (≈18k tokens in flight for this model). A user's TPOT barely suffers from sharing, so per-token latency complaints are rarely fixed by <em>less</em> batching. What suffers from sharing is TTFT, because prefill is compute-bound — that is where the trip budget and prefix caching earn their keep. And when someone says "we need another GPU", the first question is what <code>num_requests_running</code> says on the one you have.</p></div>
+
+<h2>What this changes</h2>
+<p><strong>vLLM is not a black box with flags.</strong> It is Parts 1–8 with production kernels, in one process, and every flag is a parameter of a box in the map above. When a dashboard goes red you know which box to look at, and which file.</p>
+<p><strong>The series' numbers hold up.</strong> Part 6 predicted ~4,700 tokens/s at 32 rows from a graph-replayed trip; vLLM measured 4,800. Part 7's pool arithmetic predicted 238 users at 2k context on 20 GB; the engine carved 247 on 19.31 GiB. The formulas are not approximations of the engine — they are what the engine does.</p>
+<p><strong>What is still missing is the workload.</strong> Every measurement so far is a 40-token text prompt. The workload I actually care about puts hundreds of visual tokens in front of a few words of question, which turns every trade-off in this series on its head: prefill-dominant, TTFT-bound, and the one case where weight-only int4 makes things worse. That is the next part, and the start of the production write-up.</p>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 10 — When the prompt is a picture.</strong> A vision-language model on the same engine and the same card. An image is 300–1,500 tokens of prompt for three tokens of answer, so the trip budget, prefix layout and FP8 weights stop being tuning and become the whole design. Measured on real camera frames, with cameras per GPU as the number that matters.</p>
+<p class="small">The script for this part is <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step09_vllm/lab09a_vllm_client.py">lab09a_vllm_client.py</a> — a streaming load client with no dependencies beyond the standard library, measuring TTFT and TPOT per request and scraping <code>/metrics</code> mid-run. Point it at any OpenAI-compatible server.</p>
+</div>
+
+</main>
+</body>
+</html>
