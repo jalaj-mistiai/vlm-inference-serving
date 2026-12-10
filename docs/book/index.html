@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Inference Serving, Measured — from one loop to millions of requests</title>
+<meta name="description" content="A book on LLM and VLM inference serving where every chapter is a measurement you can reproduce: from a hand-written decode loop on one GPU to vLLM, multi-GPU fleets and managed endpoints serving millions of requests. By Jalaj Jain. In progress, published chapter by chapter.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+.part{display:grid;grid-template-columns:52px 1fr;gap:14px;padding:16px 0;border-bottom:1px solid var(--line)}
+.part .n{font-size:14px;color:var(--ink2);padding-top:4px}
+.part h3{margin:0 0 4px;font-size:18px}
+.part h3 a{text-decoration:none}
+.part h3 a:hover{text-decoration:underline}
+.part p{margin:0;font-size:16px;color:var(--ink2)}
+.part .num{color:var(--ink);font-weight:500}
+.soon{opacity:.6}
+.soon .tag{display:inline-block;font-size:12px;border:1px solid var(--line);border-radius:4px;padding:1px 6px;margin-left:8px;vertical-align:middle;color:var(--ink2)}
+h2.arc{margin-top:40px}
+
+.hero{padding:30px 0 10px}
+.hero h1{font-size:44px;line-height:1.08}
+.hero .sub{font-size:22px;color:var(--ink2);margin:10px 0 24px;line-height:1.4}
+.formula{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 22px;font-family:"IBM Plex Mono",monospace;font-size:16px;line-height:1.7;margin:26px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:22px 0}
+@media (max-width:640px){.grid{grid-template-columns:1fr}}
+.card{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px}
+.card h3{margin:0 0 8px;font-size:17px}
+.card p{margin:0;font-size:15.5px;color:var(--ink2)}
+.parts{margin:10px 0 0}
+.prow{display:grid;grid-template-columns:70px 1fr 110px;gap:14px;padding:14px 0;border-bottom:1px solid var(--line);align-items:baseline}
+.prow .n{color:var(--ink2);font-size:14px}
+.prow h3{margin:0 0 4px;font-size:18px}
+.prow p{margin:0;font-size:15.5px;color:var(--ink2)}
+.status{font-size:13px;text-align:right;color:var(--ink2)}
+.status.live{color:var(--u2)}
+.author{display:grid;grid-template-columns:120px 1fr;gap:22px;align-items:start;margin:14px 0}
+.photo{width:120px;height:120px;border-radius:8px;background:var(--code);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--ink2);font-size:13px;text-align:center;padding:8px}
+.cta{display:inline-block;background:var(--model);color:#fff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:600;font-size:16px;margin:6px 10px 6px 0}
+.cta.ghost{background:transparent;color:var(--model);border:1px solid var(--model)}
+.quote{font-size:19px;line-height:1.5;color:var(--ink);border-left:4px solid var(--cache);padding:6px 18px;margin:28px 0;font-style:italic}
+
+.herogrid{display:grid;grid-template-columns:300px 1fr;gap:34px;align-items:center}
+@media (max-width:700px){.herogrid{grid-template-columns:1fr}.coverwrap{max-width:260px}}
+.cover{display:block;width:100%;height:auto;border-radius:4px;box-shadow:0 18px 40px rgba(20,33,61,.28)}
+.hero h1{font-size:40px}
+</style>
+</head>
+<body>
+<main>
+
+<div class="hero">
+<div class="herogrid">
+<div class="coverwrap"><svg class="cover" viewBox="0 0 480 720" width="300" role="img" aria-label="Book cover: Inference Serving, Measured">
+  <rect width="480" height="720" fill="#14213D"/>
+  <rect x="0" y="0" width="14" height="720" fill="#C8841A"/>
+  <g stroke="#1F3159" stroke-width="1">
+    <line x1="60" y1="470" x2="440" y2="470"/><line x1="60" y1="520" x2="440" y2="520"/><line x1="60" y1="570" x2="440" y2="570"/><line x1="60" y1="620" x2="440" y2="620"/>
+  </g>
+  <text x="60" y="92" font-family="IBM Plex Mono, monospace" font-size="13" fill="#8FA3C7" letter-spacing="2">trip = overhead + max(compute, memory)</text>
+  <text x="60" y="190" font-family="IBM Plex Sans, sans-serif" font-size="54" font-weight="600" fill="#FFFFFF" letter-spacing="-1">Inference</text>
+  <text x="60" y="250" font-family="IBM Plex Sans, sans-serif" font-size="54" font-weight="600" fill="#FFFFFF" letter-spacing="-1">Serving,</text>
+  <text x="60" y="310" font-family="IBM Plex Sans, sans-serif" font-size="54" font-weight="600" fill="#F2B15A" letter-spacing="-1">Measured</text>
+  <text x="60" y="362" font-family="IBM Plex Sans, sans-serif" font-size="17" fill="#C9D3E6">From one loop to millions of requests</text>
+  <text x="60" y="386" font-family="IBM Plex Sans, sans-serif" font-size="14" fill="#8FA3C7">How LLM and VLM engines actually work — rebuilt and timed, one idea at a time</text>
+  <g font-family="IBM Plex Mono, monospace" font-size="11" fill="#8FA3C7">
+    <rect x="60" y="440" width="380" height="18" rx="2" fill="#C94F4F"/>
+    <text x="60" y="432">eager loop · 42 ms</text>
+    <rect x="60" y="490" width="62" height="18" rx="2" fill="#2F8F7A"/>
+    <text x="60" y="482">CUDA graph · 6.85 ms</text>
+    <rect x="60" y="540" width="39" height="18" rx="2" fill="#2F8F7A"/>
+    <text x="60" y="532">vLLM · 4.26 ms</text>
+    <rect x="60" y="590" width="27" height="18" rx="2" fill="#F2B15A"/>
+    <text x="60" y="582">memory floor · 2.95 ms</text>
+    <text x="60" y="646" fill="#5C7199">the same decode trip, batch 8, one NVIDIA L4</text>
+  </g>
+  <text x="60" y="690" font-family="IBM Plex Sans, sans-serif" font-size="20" font-weight="600" fill="#FFFFFF">Jalaj Jain</text>
+</svg></div>
+<div>
+<p class="eyebrow">A book in progress · published chapter by chapter</p>
+<h1>Inference Serving, Measured</h1>
+<p class="sub">From one loop to millions of requests — how LLM and VLM serving engines actually work, rebuilt one idea at a time and measured at every step.</p>
+<a class="cta" href="https://jalaj-mistiai.github.io/vlm-inference-serving/">Read the chapters so far</a>
+<a class="cta ghost" href="https://github.com/jalaj-mistiai/vlm-inference-serving">Code and labs on GitHub</a>
+</div>
+</div>
+</div>
+
+<p>Everyone building with LLMs eventually installs vLLM, sets three flags, and moves on. That is the right call — until the latency graph goes wrong, a customer says "it's slow", and three flags are not a diagnosis. This book goes back to zero: a loop around a model, timed per step, and then one idea added at a time — each as the smallest program that shows it, each measured on a GPU you can rent for a dollar an hour, before the next.</p>
+
+<p>The whole book runs on three lines. Every chapter is a consequence of which term wins:</p>
+<div class="formula">trip time   = overhead + max(compute, memory)<br>compute     = 2 × params × tokens_in_trip ÷ TFLOPS<br>memory      = (weights + KV in flight) ÷ bandwidth</div>
+
+<div class="grid">
+<div class="card"><h3>Every number is reproducible</h3><p>Each chapter ends with a script of under a hundred lines and the number it produced. Run it on your own card; if it does not reproduce, the author wants to know.</p></div>
+<div class="card"><h3>The mistakes stay in</h3><p>The first cameras-per-GPU benchmark was wrong by 2.6× — it was measuring the prefix cache. Chapter 10 is built around how that was caught, because that is the skill.</p></div>
+<div class="card"><h3>Written for the person on call</h3><p>Not a kernel-engineering text and not a tutorial of flags. The question each chapter answers is the one a customer asks: why is it slow, what do I change, and should we buy another GPU.</p></div>
+<div class="card"><h3>From one GPU to a fleet</h3><p>Part I proves each mechanism on a single L4. Parts II–IV take the same formula to vision workloads, multi-GPU boxes, autoscaled fleets and managed endpoints — and show which conclusions survive the move.</p></div>
+</div>
+
+<h2>What is in it</h2>
+<div class="parts">
+<div class="prow"><div class="n">Part I</div><div><h3>The engine</h3><p>The loop · the second user · who rides this trip · memory in blocks · the prompt you already paid for · record once, replay · fewer bytes · guess, then check · meet the real engine</p></div><div class="status live">9 chapters, live</div></div>
+<div class="prow"><div class="n">Part II</div><div><h3>Serving vision in production</h3><p>When the prompt is a picture · cameras per GPU on AWS with Prometheus and Grafana · managed endpoint or your own box · seeing or thinking — does a reasoning VLM need its reasoning tokens</p></div><div class="status live">1 of 4 live</div></div>
+<div class="prow"><div class="n">Part III</div><div><h3>Papers, measured</h3><p>One paper per chapter, one number from it reproduced on the same hardware: speculative decoding from draft-target to DFlash · video token compression · disaggregated prefill · attention kernels you can see in nvidia-smi</p></div><div class="status">in progress</div></div>
+<div class="prow"><div class="n">Part IV</div><div><h3>LLM inference in production</h3><p>Long context and the quadratic term · chat, agent and RAG workloads as the scheduler sees them · guided decoding · FP8 vs AWQ on a 7B, both trips · Bedrock vs self-hosted on the same traffic · tensor parallel and the interconnect term</p></div><div class="status">in progress</div></div>
+<div class="prow"><div class="n">Part V</div><div><h3>The questions you will be asked</h3><p>The questions a forward-deployed or inference engineer gets in the room — each answered with a measurement from an earlier chapter, and the wrong answer that sounds right explained</p></div><div class="status">planned</div></div>
+</div>
+
+<p class="quote">"Decode is memory-bound, so an idle seat is wasted bandwidth — fill the batch before you buy a GPU."</p>
+
+<h2>Who it is for</h2>
+<p>Engineers who deploy models rather than train them: forward-deployed engineers, ML platform and infrastructure engineers, and founders running their own serving stack. You should be comfortable with Python and have seen a transformer; you do not need to have written a CUDA kernel. If you have ever been asked "can we handle twice the users?" and answered from a feeling rather than a formula, it is for you.</p>
+
+<h2>About the author</h2>
+<div class="author">
+<img class="photo" src="photo.jpg" alt="Jalaj Jain" style="object-fit:cover;padding:0">
+<div>
+<p><strong>Jalaj Jain</strong> builds startups, writes code and draws cartoons. He is the CTO and technical co-founder of Misti AI, a physical-AI company whose computer vision runs on mine sites, warehouses and retail floors — places where a vision-language model's verdict has to arrive before the forklift does. He designed its edge architecture and the pipelines that send camera crops to a VLM under a strict token budget, which is where the questions in this book came from.</p>
+<p>Before Misti he co-founded IMERA.AI, a medical-vision company, and as its only engineer took a full-body X-ray diagnostic system from research paper to clinical deployment at a tenth of a cent per study. He writes about engineering architecture, startups and the occasional cartoon at <a href="https://jalajjain.com">jalajjain.com</a>, and lives in London.</p>
+<p class="small"><a href="https://www.linkedin.com/in/jalaj-jain-354601/">LinkedIn</a> · <a href="https://github.com/jalaj-mistiai">GitHub</a> · <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/">The series</a></p>
+</div>
+</div>
+
+<div class="next">
+<p><strong>Follow along.</strong> Chapters are published as they are measured, at <a href="https://jalaj-mistiai.github.io/vlm-inference-serving/">jalaj-mistiai.github.io/vlm-inference-serving</a>. The labs are open source; the hardware is one NVIDIA L4 for Part I and AWS g6, p4d and p5 instances for the rest.</p>
+</div>
+
+</main>
+</body>
+</html>
