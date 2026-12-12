@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Two flags, twice the cameras — Inference Engines from Scratch, Part 11</title>
-<meta name="description" content="One L4, one VLM, one question per frame: 20 cameras at a frame a second. Why the GPU was already at its wall (power, not FLOPs), and the only two knobs that move a prefill-bound workload — FP8 weights and smaller frames — measured: 20 → 25 → 41 cameras. Part 11 of a series.">
+<title>Inference Engines from Scratch — a measured series on LLM and VLM serving</title>
+<meta name="description" content="How LLM inference engines actually work, rebuilt one idea at a time on a single NVIDIA L4 and measured at every step: the loop, batching, continuous batching, paged KV, prefix caching, CUDA graphs, quantisation, speculative decoding, then vLLM itself. Each part is a runnable lab.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>
 :root{
@@ -48,86 +48,60 @@ hr{border:0;border-top:1px solid var(--line);margin:46px 0}
 .next p:last-child{margin:0}
 .small{font-size:15px;color:var(--ink2)}
 a{color:var(--model)}
+.part{display:grid;grid-template-columns:52px 1fr;gap:14px;padding:16px 0;border-bottom:1px solid var(--line)}
+.part .n{font-size:14px;color:var(--ink2);padding-top:4px}
+.part h3{margin:0 0 4px;font-size:18px}
+.part h3 a{text-decoration:none}
+.part h3 a:hover{text-decoration:underline}
+.part p{margin:0;font-size:16px;color:var(--ink2)}
+.part .num{color:var(--ink);font-weight:500}
+.soon{opacity:.6}
+.soon .tag{display:inline-block;font-size:12px;border:1px solid var(--line);border-radius:4px;padding:1px 6px;margin-left:8px;vertical-align:middle;color:var(--ink2)}
+h2.arc{margin-top:40px}
 </style>
 </head>
 <body>
 <main>
 
-<p class="eyebrow">Inference Engines from Scratch · Part 11</p>
-<h1>Two flags, twice the cameras</h1>
-<p class="standfirst">Part 10 ended at a wall: about twenty frames a second from one L4, the GPU at 100%, and a FLOPs sum that said the language model was only using a third of the card. This part finds out what the wall was, then turns the two knobs that a prefill-bound workload actually responds to. Same GPU, same model, same question: 20 cameras becomes 41.</p>
-<p class="byline">Part 11 of a series. Earlier: <a href="../part10/">when the prompt is a picture</a>, and <a href="../">Part I</a> for the engine. Setup as before: Qwen3-VL-4B-Instruct under vLLM, one NVIDIA L4, real site frames, prefix caching <em>off</em> so every frame pays full price, the client from Part 10.</p>
+<p class="eyebrow">A measured series</p>
+<h1>Inference Engines from Scratch</h1>
+<p class="standfirst">How LLM and VLM serving engines actually work, rebuilt one idea at a time on a single NVIDIA L4 and measured at every step. Each part is a small program, the number it produced, and what that number means when a customer says "it's slow".</p>
+<p class="byline">By <a href="https://jalajjain.com">Jalaj Jain</a> · this series is becoming a book: <a href="book/">Inference Serving, Measured</a> · code and labs at <a href="https://github.com/jalaj-mistiai/vlm-inference-serving">github.com/jalaj-mistiai/vlm-inference-serving</a> · model throughout: SmolLM2-360M, so every lab runs in minutes on one GPU</p>
 
-<h2>What the wall was</h2>
-<p>The question from Part 10: throughput flattened at 19.3 requests per second with 280-token prompts, which is 5,400 prompt tokens per second, which at 2 × 4B FLOPs per token is 43 TFLOPS — on a card whose spec sheet says 120. Either the language model had headroom and something else was the bottleneck, or the spec sheet was the wrong number. Two suspects, one measurement each: <code>nvidia-smi</code> on the GPU and <code>top</code> on the CPU, during a concurrency-16 run.</p>
-<pre>GPU-Util   100%
-Pwr:Usage  71 W / 72 W</pre>
-<p>Both numbers matter. 100% says the GPU never waited for the CPU — so preprocessing was not the wall, and more vCPUs would buy nothing. <strong>71 W of 72 W says the card was at its power limit.</strong> A GPU at its power cap protects itself by lowering its clocks; it is busy every instant and running slower than the spec sheet in every one of them. The 120 TFLOPS is the unthrottled peak for an ideal matmul. The <em>sustained</em> number on this mix of work — language-model prefill, the vision encoder's ~1,000 patches per frame, attention, norms — at 72 W is close to what we measured. There was no headroom. The denominator was wrong.</p>
-<div class="key"><p><strong>Rule to keep:</strong> when utilisation reads 100%, read the power line. At the cap, the spec-sheet TFLOPS does not apply, and the "headroom" a FLOPs sum shows is an artefact. For an L4 the sustained figure on VLM prefill is roughly 45 TFLOPS, not 120 — that correction goes into every prefill estimate from here on.</p></div>
-<p>This also narrows the levers to exactly two. A card at its power limit can only serve more frames if each frame needs <em>less work</em>, or if the same work is done with <em>fewer joules</em>. Smaller images do the first. FP8 tensor cores do the second.</p>
+<p>Everyone building with LLMs eventually installs vLLM, sets three flags, and moves on. That is the right call. But the day the latency graph goes wrong, three flags are not enough, and "it's slow" is not a diagnosis. This series goes back to zero: a loop around a model, timed per trip, and then one idea added at a time — each as the smallest program that shows it, each measured before the next.</p>
 
-<h2>Knob one: FP8 weights</h2>
-<p>Same server, one flag added — <code>--quantization fp8</code>. vLLM converts the bf16 weights to one byte per number at load time and runs the language model's matmuls on the 8-bit tensor cores with both operands in 8 bits: Part 7's W8A8 row, the one that helps prefill, as opposed to weight-only int4, which would have made this workload slower.</p>
-<table>
-<tr><th></th><th>bf16</th><th>fp8</th></tr>
-<tr><td>single request, TTFT at 672 px</td><td>108 ms</td><td><strong>53 ms</strong></td></tr>
-<tr><td>16 in flight, requests / s</td><td>19.3</td><td><strong>25.5</strong></td></tr>
-<tr><td>16 in flight, TTFT p95</td><td>748 ms</td><td>~490 ms</td></tr>
-<tr><td>answer on the six test frames</td><td>no</td><td>no</td></tr>
-</table>
-<p>The single request halved. The busy server gained a third. Both are the same mechanism seen from different sides. A request is a chain — JPEG decode and patching on the CPU, the vision encoder, the language-model matmuls over 280 tokens, attention and sampling, two decode tokens — and FP8 touches one link: the matmuls. A lone request on an idle GPU has the matmuls as its longest link, so halving them nearly halves the chain. Sixteen requests on a power-capped GPU are paying for every link at once, and the links FP8 does not touch — the encoder, which vLLM's <code>fp8</code> leaves in bf16, and everything on the CPU — are now the larger share. Amdahl's law, measured: per-request GPU time went from 1 ÷ 19.3 = 51.8 ms to 1 ÷ 25.5 = 39.2 ms, a saving of 12.6 ms; if that is half of the matmul time, the matmuls were ~25 ms of the 52 and the rest was never on the table.</p>
+<p>Three formulas carry the whole thing. Everything else is a consequence of which term wins:</p>
+<pre>trip time   = overhead + max(compute, memory)
+compute     = 2 × params × tokens_in_trip ÷ TFLOPS
+memory      = (weights + KV in flight) ÷ bandwidth</pre>
 
-<h2>Knob two: smaller frames</h2>
-<p>The other lever hits every link that scales with the picture — the encoder's patches <em>and</em> the prefill tokens. Resize the frame to a 448-pixel long edge instead of 672: 112 image tokens instead of 252, 2.25× less. Same FP8 server.</p>
-<table>
-<tr><th></th><th>fp8, 672 px</th><th>fp8, 448 px</th></tr>
-<tr><td>prompt tokens</td><td>280</td><td>140</td></tr>
-<tr><td>single request, TTFT</td><td>53 ms</td><td><strong>43 ms</strong></td></tr>
-<tr><td>16 in flight, requests / s</td><td>25.5</td><td><strong>~41</strong></td></tr>
-<tr><td>16 in flight, TTFT p95</td><td>~490 ms</td><td>~300 ms</td></tr>
-</table>
-<p>1.6× for 2.25× fewer tokens. Again less than proportional, and again the gap is information: fit <code>cost = fixed + k × image tokens</code> to the two points (39.2 ms at 252 tokens, 24.4 ms at 112) and you get about <strong>0.1 ms per image token and 12.5 ms of fixed cost per request</strong>. At 448 px half of each request is now the part that does not depend on the picture at all — JPEG decode, base64, HTTP, sampling, per-request bookkeeping. The next 20% is not on the GPU.</p>
+<h2 class="arc">I · The engine</h2>
+<p class="small">Nine parts. Parts 1, 2, 5, 6, 8 and 9 run on the GPU; 3, 4 and 5a are simulators, because the question is bookkeeping, not kernels.</p>
+<div class="part"><div class="n">Part 1</div><div><h3><a href="part1/">The loop is the engine</a></h3><p>A 360M model on an L4 spends 95% of every decode step waiting for Python. Two hand-written loops, timed per trip — and the formula the whole series runs on.</p><p class="num">naive 37.7 ms · cached 36.7 ms · the cache bought 3%</p></div></div>
+<div class="part"><div class="n">Part 2</div><div><h3><a href="part2/">The second user</a></h3><p>One decode trip serving 32 users costs 42.7 ms against 42.0 ms for two. Why batching is almost free, and where it stops being free.</p><p class="num">27 → 749 tok/s for a 2% longer trip</p></div></div>
+<div class="part"><div class="n">Part 3</div><div><h3><a href="part3/">Who rides this trip</a></h3><p>Decide the batch every trip, not once. Static against continuous on the same 32 requests, the five vLLM knobs, and the three metrics that tell you which to turn.</p><p class="num">p95 TTFT 8,021 → 3,848 ms · 68% → 100% useful work</p></div></div>
+<div class="part"><div class="n">Part 4</div><div><h3><a href="part4/">Memory in blocks</a></h3><p>A contiguous slab per request serves 3 users with 76% of memory reserved for nothing. 16-token blocks from a free list serve 11. Paged attention is a page table.</p><p class="num">p95 TTFT 5,981 → 60 ms · 244 vs 1,667 users on an L4</p></div></div>
+<div class="part"><div class="n">Part 5</div><div><h3><a href="part5/">The prompt you already paid for</a></h3><p>Hash full blocks, keep them with a reference count, skip prefill for every block a new request matches. And why prompt order decides what it is worth.</p><p class="num">51% of prefill skipped · 519 → 60 ms on the real model, identical output</p></div></div>
+<div class="part"><div class="n">Part 6</div><div><h3><a href="part6/">Record once, replay</a></h3><p>35 ms of Python issuing 400 kernel launches becomes one call. The same decode trip, three ways, and the one thing that has to be right.</p><p class="num">42.6 → 6.85 ms, floor 2.95 · the flag that gets left on</p></div></div>
+<div class="part"><div class="n">Part 7</div><div><h3><a href="part7/">Fewer bytes</a></h3><p>Quantisation is two knobs, not one: the weights and the cache. Worked by hand against the trip formula, and why weight-only int4 makes prefill slower.</p><p class="num">decode floor 2.95 → 1.16 → 0.88 ms · fp8 cache doubles users</p></div></div>
+<div class="part"><div class="n">Part 8</div><div><h3><a href="part8/">Guess, then check</a></h3><p>A small draft guesses four tokens; the target checks them in one pass; keep the longest correct prefix. Lossless — and the wall clock got slower, for a reason worth knowing.</p><p class="num">2.6 tokens per target trip · break-even on L4, 1.6× on H100</p></div></div>
+<div class="part"><div class="n">Part 9</div><div><h3><a href="part9/">Meet the real engine</a></h3><p>vLLM on the same model and card. The start-up log read as Parts 1–8 replaying in order, every box found in the code, every knob by its real name, and the one line to keep.</p><p class="num">4.26 ms per trip at 8 users, 4.56 at 32 · 4,800 tok/s</p></div></div>
 
-<h2>The table</h2>
-<table>
-<tr><th>configuration</th><th>req / s</th><th>cameras @ 1 fps</th><th>cameras @ 0.2 fps</th><th>TTFT p95 at that load</th></tr>
-<tr><td>bf16, 672 px (Part 10)</td><td>19.3</td><td>19</td><td>96</td><td>748 ms</td></tr>
-<tr><td>fp8, 672 px</td><td>25.5</td><td>25</td><td>127</td><td>~490 ms</td></tr>
-<tr><td>fp8, 448 px</td><td>~41</td><td><strong>41</strong></td><td><strong>205</strong></td><td>~300 ms</td></tr>
-</table>
-<div class="key"><p><strong>One L4, same model, same question: 20 → 41 cameras at a frame a second, from two flags.</strong> Neither flag is a scheduling knob. Seats, batch size, KV cache, prefix caching — the levers that gave Part I its speed-ups — did nothing here, because a VLM request is a long prompt and a short answer, and that is a compute problem: do the work faster, or do less of it.</p></div>
 
-<h2>The accuracy gate</h2>
-<p>None of the above counts unless the answer is still right. Six frames saying "no" prove nothing, so the gate is a labelled set: 200 frames from a public hard-hat detection dataset with human-drawn boxes, 100 where someone is bare-headed and 100 where everyone is wearing a hat, the same 200 for every row. The model's first word is scored against the boxes, and the two error types are kept apart, because for a safety product they are not the same error: a missed bare head is the dangerous one, a false alarm is a nuisance.</p>
-<table>
-<tr><th>configuration</th><th>prompt tokens</th><th>accuracy</th><th>missed violations (of 100)</th><th>false alarms (of 100)</th></tr>
-<tr><td>bf16, 672 px</td><td>469</td><td>91.5%</td><td>4</td><td>13</td></tr>
-<tr><td>bf16, 448 px</td><td>224</td><td>90.5%</td><td>7</td><td>12</td></tr>
-<tr><td>fp8, 672 px</td><td>469</td><td>91.5%</td><td>6</td><td>11</td></tr>
-<tr><td>fp8, 448 px</td><td>224</td><td>89.5%</td><td><strong>9</strong></td><td>12</td></tr>
-</table>
-<p>The headline number barely moves — two points from the slowest row to the fastest. The column that moves is the one that matters: missed bare heads go 4 → 9 across the two flags, while false alarms stay flat. That is the shape you would expect from shrinking the picture — small heads at the back of a frame are the ones that vanish at 448 pixels — and it is the real price of "41 cameras": roughly five more missed violations per hundred, on this set, with this prompt.</p>
-<p>Honest sizing: with 100 frames per class, a difference of a few frames is inside the noise (about ±3 points). This table is a direction, not a verdict. Before anyone changes <code>max_pixels</code> on a production server the same run needs 500 per class, the customer's own frames, and the product's own answer to "how many misses per hundred is acceptable" — which is not an engineering decision.</p>
-<div class="key"><p><strong>The two flags buy 2.1× the cameras and cost about five missed violations per hundred.</strong> Whether that trade is right depends on the site. What the engineer owes the customer is the table, not the recommendation.</p></div>
+<h2 class="arc">II · Serving vision in production</h2>
+<p class="small">The workload Part I was for: cameras, not chat. Same engine, same card, real site frames — and then AWS.</p>
+<div class="part"><div class="n">Part 10</div><div><h3><a href="part10/">When the prompt is a picture</a></h3><p>A vision-language model on the same engine. A 672-pixel frame is 252 tokens of prompt for two tokens of answer; every trade-off in Part I turns over. And the first cameras-per-GPU number was wrong by 2.6×, because the benchmark was measuring the prefix cache.</p><p class="num">20 cameras at 1 fps per L4, not 52 · 76% cache hits caught on /metrics</p></div></div>
+<div class="part"><div class="n">Part 11</div><div><h3><a href="part11/">Two flags, twice the cameras</a></h3><p>What the 20-frame wall was — the GPU at its power cap, not out of FLOPs — and the only two knobs a prefill-bound workload responds to, measured: FP8 weights, then smaller frames.</p><p class="num">20 → 25 → 41 cameras at 1 fps on one L4 · "L4 sustains ~45 TFLOPS, not 120"</p></div></div>
+<div class="part soon"><div class="n">Part 12</div><div><h3>Cameras per GPU, in production<span class="tag">coming</span></h3><p>The same rig on AWS: Poisson arrivals shaped like N cameras, Prometheus and Grafana on the four counters that matter, an accuracy gate, and cost per camera-hour from the actual bill.</p></div></div>
+<div class="part soon"><div class="n">Part 13</div><div><h3>Bedrock or your own box<span class="tag">coming</span></h3><p>The same camera-shaped traffic against a managed endpoint. Latency distributions, cost curves, and where the crossover sits.</p></div></div>
+<div class="part soon"><div class="n">Part 14</div><div><h3>Seeing or thinking<span class="tag">coming</span></h3><p>Does a reasoning VLM need its reasoning tokens for a safety verdict, or its visual tokens? Measured on the same rig.</p></div></div>
 
-<h2>What these numbers do not say</h2>
-<ul>
-  <li><strong>Anything about memory.</strong> KV-cache usage never passed 6% in any run; preemptions stayed at zero. Every Part I lever about the cache is irrelevant to this workload, and <code>--kv-cache-dtype fp8</code> would double a pool that sits empty.</li>
-  <li><strong>Steady-state under real arrivals.</strong> These are "16 in flight" runs. Real cameras arrive as a Poisson process at some rate, and the right tool for that is vLLM's own <code>vllm bench serve --request-rate</code>, which a later part uses.</li>
-  <li><strong>Anything about clips.</strong> A production VLM server is fed multi-frame clips, where frames-per-clip becomes a bigger lever than resolution or FP8. That is the next part.</li>
-</ul>
-<p>Two measurement notes, kept in because they bit. Prefix caching must be off, or the second time a frame is seen it costs 28 tokens instead of 280 — Part 10's mistake, avoided here with <code>--no-enable-prefix-caching</code> and checked on the hit counter. And the first request at a <em>new</em> resolution pays a one-off (the encoder's kernels for a new shape): a single-sample TTFT read 116 ms for 672 px right after a batch of 448s, against 53 ms warmed. Use three repeats and say so.</p>
-
-<h2>What this changes</h2>
-<p><strong>The reference card gets a correction.</strong> "L4: 120 TFLOPS peak" becomes "L4: ~45 TFLOPS sustained on VLM prefill at the 72 W cap". Any estimate of cameras per GPU built on the spec-sheet number is 2–3× too optimistic.</p>
-<p><strong>The lever order for a VLM, measured:</strong> FP8 first (one flag, no change to the headline accuracy, a small shift in misses), resolution second (the bigger gain, the bigger accuracy cost, a product decision), then whatever is left is off the GPU — preprocessing and transport — and the fix for that is architectural, not a flag.</p>
-<p><strong>The customer answer.</strong> "We run 20 cameras per L4 and want 40" is answered without buying hardware: two flags, an accuracy table, and a question back — how many misses per hundred can the site accept? The second GPU is what you buy when the answer is "none", and then you know exactly what it returns.</p>
 
 <hr>
 
 <div class="next">
-<p><strong>Part 12 — Clips.</strong> A production VLM server is not fed single frames; it is fed clips, and <code>num_frames</code> becomes the biggest lever on the board. Frames per clip at 1, 2, 4 and 8, tokens and clips per second per GPU, and the same accuracy gate on labelled video — so "four frames is enough" is a measured claim.</p>
-<p class="small">Scripts: <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step10_vlm/lab10a_vlm_client.py">lab10a_vlm_client.py</a> for the load runs (unchanged from Part 10; the runs differ only in server flags and <code>--size</code>) and <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step11_cameras/lab11a_accuracy.py">lab11a_accuracy.py</a> for the gate — 200 labelled frames from <a href="https://huggingface.co/datasets/keremberke/hard-hat-detection">keremberke/hard-hat-detection</a>, fixed seed, confusion table per size. Launch lines are in the text.</p>
+<p><strong>How to read it.</strong> In order, one part a sitting. Every part ends with a prediction for the next, so you can check your own model of the engine against the measurement before reading on. Every number in the series came from a script in the repo; if one of them does not reproduce on your card, I would like to hear about it.</p>
+<p class="small">Measured on one NVIDIA L4 (24 GB, 300 GB/s, 120 fp16 TFLOPS peak) with HuggingFace Transformers for Parts 1–8 and vLLM V1 for Part 9. Reference: NVIDIA Technical Blog posts on speculative decoding and DFlash are cited where used.</p>
 </div>
 
 </main>
