@@ -66,7 +66,7 @@ h2.arc{margin-top:40px}
 <p class="eyebrow">A measured series</p>
 <h1>Inference Engines from Scratch</h1>
 <p class="standfirst">How LLM and VLM serving engines actually work, rebuilt one idea at a time on a single NVIDIA L4 and measured at every step. Each part is a small program, the number it produced, and what that number means when a customer says "it's slow".</p>
-<p class="byline">By Jalaj · code and labs at <a href="https://github.com/jalaj-mistiai/vlm-inference-serving">github.com/jalaj-mistiai/vlm-inference-serving</a> · model throughout: SmolLM2-360M, so every lab runs in minutes on one GPU</p>
+<p class="byline">By <a href="https://jalajjain.com">Jalaj Jain</a> · this series is becoming a book: <a href="book/">Inference Serving, Measured</a> · code and labs at <a href="https://github.com/jalaj-mistiai/vlm-inference-serving">github.com/jalaj-mistiai/vlm-inference-serving</a> · model throughout: SmolLM2-360M, so every lab runs in minutes on one GPU</p>
 
 <p>Everyone building with LLMs eventually installs vLLM, sets three flags, and moves on. That is the right call. But the day the latency graph goes wrong, three flags are not enough, and "it's slow" is not a diagnosis. This series goes back to zero: a loop around a model, timed per trip, and then one idea added at a time — each as the smallest program that shows it, each measured before the next.</p>
 
@@ -89,11 +89,12 @@ memory      = (weights + KV in flight) ÷ bandwidth</pre>
 
 
 <h2 class="arc">II · Serving vision in production</h2>
-<p class="small">The workload Part I was for: cameras, not chat. Same engine, same card, real frames — and then AWS.</p>
-<div class="part soon"><div class="n">Part 10</div><div><h3>When the prompt is a picture<span class="tag">coming</span></h3><p>A vision-language model on the same engine. Hundreds of visual tokens for three tokens of answer turns every trade-off in Part I on its head: prefill-dominant, TTFT-bound, the one case where int4 hurts.</p></div></div>
-<div class="part soon"><div class="n">Part 11</div><div><h3>Cameras per GPU<span class="tag">coming</span></h3><p>A production vLLM deployment on AWS with Prometheus and Grafana, a load generator shaped like N camera streams, and cost per camera as the number that matters.</p></div></div>
-<div class="part soon"><div class="n">Part 12</div><div><h3>Bedrock or your own box<span class="tag">coming</span></h3><p>The same camera-shaped traffic against a managed endpoint. Latency distributions, cost curves, and where the crossover sits.</p></div></div>
-<div class="part soon"><div class="n">Part 13</div><div><h3>Seeing or thinking<span class="tag">coming</span></h3><p>Does a reasoning VLM need its reasoning tokens for a safety verdict, or its visual tokens? Measured on the same rig.</p></div></div>
+<p class="small">The workload Part I was for: cameras, not chat. Same engine, same card, real site frames — and then AWS.</p>
+<div class="part"><div class="n">Part 10</div><div><h3><a href="part10/">When the prompt is a picture</a></h3><p>A vision-language model on the same engine. A 672-pixel frame is 252 tokens of prompt for two tokens of answer; every trade-off in Part I turns over. And the first cameras-per-GPU number was wrong by 2.6×, because the benchmark was measuring the prefix cache.</p><p class="num">20 cameras at 1 fps per L4, not 52 · 76% cache hits caught on /metrics</p></div></div>
+<div class="part"><div class="n">Part 11</div><div><h3><a href="part11/">Two flags, twice the cameras</a></h3><p>What the 20-frame wall was — the GPU at its power cap, not out of FLOPs — and the only two knobs a prefill-bound workload responds to, measured: FP8 weights, then smaller frames.</p><p class="num">20 → 25 → 41 cameras at 1 fps on one L4 · "L4 sustains ~45 TFLOPS, not 120"</p></div></div>
+<div class="part soon"><div class="n">Part 12</div><div><h3>Cameras per GPU, in production<span class="tag">coming</span></h3><p>The same rig on AWS: Poisson arrivals shaped like N cameras, Prometheus and Grafana on the four counters that matter, an accuracy gate, and cost per camera-hour from the actual bill.</p></div></div>
+<div class="part soon"><div class="n">Part 13</div><div><h3>Bedrock or your own box<span class="tag">coming</span></h3><p>The same camera-shaped traffic against a managed endpoint. Latency distributions, cost curves, and where the crossover sits.</p></div></div>
+<div class="part soon"><div class="n">Part 14</div><div><h3>Seeing or thinking<span class="tag">coming</span></h3><p>Does a reasoning VLM need its reasoning tokens for a safety verdict, or its visual tokens? Measured on the same rig.</p></div></div>
 
 
 <hr>
