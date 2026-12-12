@@ -97,24 +97,37 @@ Pwr:Usage  71 W / 72 W</pre>
 </table>
 <div class="key"><p><strong>One L4, same model, same question: 20 → 41 cameras at a frame a second, from two flags.</strong> Neither flag is a scheduling knob. Seats, batch size, KV cache, prefix caching — the levers that gave Part I its speed-ups — did nothing here, because a VLM request is a long prompt and a short answer, and that is a compute problem: do the work faster, or do less of it.</p></div>
 
+<h2>The accuracy gate</h2>
+<p>None of the above counts unless the answer is still right. Six frames saying "no" prove nothing, so the gate is a labelled set: 200 frames from a public hard-hat detection dataset with human-drawn boxes, 100 where someone is bare-headed and 100 where everyone is wearing a hat, the same 200 for every row. The model's first word is scored against the boxes, and the two error types are kept apart, because for a safety product they are not the same error: a missed bare head is the dangerous one, a false alarm is a nuisance.</p>
+<table>
+<tr><th>configuration</th><th>prompt tokens</th><th>accuracy</th><th>missed violations (of 100)</th><th>false alarms (of 100)</th></tr>
+<tr><td>bf16, 672 px</td><td>469</td><td>91.5%</td><td>4</td><td>13</td></tr>
+<tr><td>bf16, 448 px</td><td>224</td><td>90.5%</td><td>7</td><td>12</td></tr>
+<tr><td>fp8, 672 px</td><td>469</td><td>91.5%</td><td>6</td><td>11</td></tr>
+<tr><td>fp8, 448 px</td><td>224</td><td>89.5%</td><td><strong>9</strong></td><td>12</td></tr>
+</table>
+<p>The headline number barely moves — two points from the slowest row to the fastest. The column that moves is the one that matters: missed bare heads go 4 → 9 across the two flags, while false alarms stay flat. That is the shape you would expect from shrinking the picture — small heads at the back of a frame are the ones that vanish at 448 pixels — and it is the real price of "41 cameras": roughly five more missed violations per hundred, on this set, with this prompt.</p>
+<p>Honest sizing: with 100 frames per class, a difference of a few frames is inside the noise (about ±3 points). This table is a direction, not a verdict. Before anyone changes <code>max_pixels</code> on a production server the same run needs 500 per class, the customer's own frames, and the product's own answer to "how many misses per hundred is acceptable" — which is not an engineering decision.</p>
+<div class="key"><p><strong>The two flags buy 2.1× the cameras and cost about five missed violations per hundred.</strong> Whether that trade is right depends on the site. What the engineer owes the customer is the table, not the recommendation.</p></div>
+
 <h2>What these numbers do not say</h2>
 <ul>
-  <li><strong>Whether 448 px is still correct.</strong> Six frames answering "no" proves nothing. A smaller image is a win only if the verdict holds on the labelled set — that run is the gate before anyone changes <code>max_pixels</code> on a production server, and it is the next thing this rig does. The same applies, more mildly, to FP8.</li>
   <li><strong>Anything about memory.</strong> KV-cache usage never passed 6% in any run; preemptions stayed at zero. Every Part I lever about the cache is irrelevant to this workload, and <code>--kv-cache-dtype fp8</code> would double a pool that sits empty.</li>
-  <li><strong>Steady-state under real arrivals.</strong> These are "16 in flight" runs. Real cameras arrive as a Poisson process at some rate, and the right tool for that is vLLM's own <code>vllm bench serve --request-rate</code>, which the next part uses.</li>
+  <li><strong>Steady-state under real arrivals.</strong> These are "16 in flight" runs. Real cameras arrive as a Poisson process at some rate, and the right tool for that is vLLM's own <code>vllm bench serve --request-rate</code>, which a later part uses.</li>
+  <li><strong>Anything about clips.</strong> A production VLM server is fed multi-frame clips, where frames-per-clip becomes a bigger lever than resolution or FP8. That is the next part.</li>
 </ul>
 <p>Two measurement notes, kept in because they bit. Prefix caching must be off, or the second time a frame is seen it costs 28 tokens instead of 280 — Part 10's mistake, avoided here with <code>--no-enable-prefix-caching</code> and checked on the hit counter. And the first request at a <em>new</em> resolution pays a one-off (the encoder's kernels for a new shape): a single-sample TTFT read 116 ms for 672 px right after a batch of 448s, against 53 ms warmed. Use three repeats and say so.</p>
 
 <h2>What this changes</h2>
 <p><strong>The reference card gets a correction.</strong> "L4: 120 TFLOPS peak" becomes "L4: ~45 TFLOPS sustained on VLM prefill at the 72 W cap". Any estimate of cameras per GPU built on the spec-sheet number is 2–3× too optimistic.</p>
-<p><strong>The lever order for a VLM, measured:</strong> resolution first (hits encoder and prefill, costs nothing, needs the accuracy check), FP8 second (one flag, no accuracy loss seen), then whatever is left is off the GPU — preprocessing and transport — and the fix for that is architectural, not a flag.</p>
-<p><strong>The customer answer.</strong> "We run 20 cameras per L4 and want 40" is answered without buying hardware: two flags and an accuracy test. The second GPU is what you buy after the two flags, when you know exactly what it will return.</p>
+<p><strong>The lever order for a VLM, measured:</strong> FP8 first (one flag, no change to the headline accuracy, a small shift in misses), resolution second (the bigger gain, the bigger accuracy cost, a product decision), then whatever is left is off the GPU — preprocessing and transport — and the fix for that is architectural, not a flag.</p>
+<p><strong>The customer answer.</strong> "We run 20 cameras per L4 and want 40" is answered without buying hardware: two flags, an accuracy table, and a question back — how many misses per hundred can the site accept? The second GPU is what you buy when the answer is "none", and then you know exactly what it returns.</p>
 
 <hr>
 
 <div class="next">
-<p><strong>Part 12 — Cameras per GPU, in production.</strong> The same rig on an AWS g6 instance: <code>vllm bench serve</code> with Poisson arrivals shaped like N cameras, Prometheus scraping <code>/metrics</code>, a Grafana panel on the four counters that matter, an accuracy gate on the labelled frames, and cost per camera-hour from the actual bill.</p>
-<p class="small">Script: <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step10_vlm/lab10a_vlm_client.py">lab10a_vlm_client.py</a>, unchanged from Part 10 — the three runs differ only in the server's flags and the <code>--size</code> argument. Launch lines are in the text.</p>
+<p><strong>Part 12 — Clips.</strong> A production VLM server is not fed single frames; it is fed clips, and <code>num_frames</code> becomes the biggest lever on the board. Frames per clip at 1, 2, 4 and 8, tokens and clips per second per GPU, and the same accuracy gate on labelled video — so "four frames is enough" is a measured claim.</p>
+<p class="small">Scripts: <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step10_vlm/lab10a_vlm_client.py">lab10a_vlm_client.py</a> for the load runs (unchanged from Part 10; the runs differ only in server flags and <code>--size</code>) and <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step11_cameras/lab11a_accuracy.py">lab11a_accuracy.py</a> for the gate — 200 labelled frames from <a href="https://huggingface.co/datasets/keremberke/hard-hat-detection">keremberke/hard-hat-detection</a>, fixed seed, confusion table per size. Launch lines are in the text.</p>
 </div>
 
 </main>
