@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The timestamp that costs you a GPU — Inference Engines from Scratch, Part 12</title>
+<meta name="description" content="Two lines at the top of a system prompt — a timestamp and a session id — take an agent's prefix-cache hit rate from 80% to zero and its time-to-first-token from 122 ms to 709 ms by turn ten. Measured on one L4. The first post of the LLM arc.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#F6F7F9; --paper:#FFFFFF; --ink:#1C2230; --ink2:#4A5468; --line:#D9DEE6;
+  --model:#2F5FB3; --model-soft:#DCE6F7; --cache:#C8841A; --cache-soft:#FBEBD0;
+  --waste:#C94F4F; --waste-soft:#F8DCDC; --code:#EEF1F5; --u2:#2E8B6E; --u2-soft:#D8F0E6;
+  color-scheme:light;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#13161C; --paper:#1B1F27; --ink:#E6E9EF; --ink2:#A3ABBA; --line:#303642;
+  --model:#7FA6EE; --model-soft:#1F2C47; --cache:#E8A64A; --cache-soft:#3A2C14;
+  --waste:#E57373; --waste-soft:#3F2222; --code:#232833; --u2:#5CC9A4; --u2-soft:#163A2E; color-scheme:dark; }}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:17.5px;line-height:1.62}
+main{max-width:700px;margin:0 auto;padding:44px 20px 90px}
+.eyebrow{font-size:14px;color:var(--ink2);letter-spacing:.02em;margin:0 0 10px}
+h1{font-size:36px;line-height:1.14;font-weight:600;margin:0 0 14px;letter-spacing:-.015em}
+.standfirst{font-size:19px;color:var(--ink2);margin:0 0 20px;line-height:1.5}
+.byline{font-size:14.5px;color:var(--ink2);border-bottom:1px solid var(--line);padding-bottom:22px;margin:0 0 34px}
+h2{font-size:23px;font-weight:600;margin:46px 0 12px;letter-spacing:-.01em}
+h3{font-size:18px;font-weight:600;margin:28px 0 8px}
+p{margin:0 0 16px}
+figure{margin:22px 0 26px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto}
+figcaption{color:var(--ink2);font-size:14.5px;margin-top:10px;line-height:1.5}
+svg{display:block;max-width:100%;height:auto;font-family:"IBM Plex Sans",sans-serif}
+code,pre{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:15px}
+pre{background:var(--code);padding:15px 17px;border-radius:6px;font-size:14.5px;line-height:1.55;overflow-x:auto;margin:14px 0 20px}
+.key{border-left:4px solid var(--cache);background:var(--paper);padding:14px 18px;border-radius:0 6px 6px 0;margin:24px 0}
+.key p{margin:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:12px 0 20px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2)}
+ul,ol{padding-left:22px;margin:0 0 16px}
+li{margin-bottom:7px}
+hr{border:0;border-top:1px solid var(--line);margin:46px 0}
+.next{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:18px 20px;margin:30px 0 0}
+.next p{margin:0 0 8px}
+.next p:last-child{margin:0}
+.small{font-size:15px;color:var(--ink2)}
+a{color:var(--model)}
+</style>
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Inference Engines from Scratch · Part 12</p>
+<h1>The timestamp that costs you a GPU</h1>
+<p class="standfirst">An agent re-sends its whole conversation every turn, so the prompt grows and grows. Done right, that costs almost nothing — the server finds the history already in its cache. Done wrong, every turn recomputes everything from scratch. The difference is two lines at the top of a system prompt, and by turn ten it is 5.8× on time-to-first-token.</p>
+<p class="byline">Part 12, and the first of the LLM arc. The engine was built in <a href="../">Parts 1–9</a>; this one puts a text workload on it. Qwen3-VL-4B-Instruct under vLLM, one NVIDIA L4, FP8 weights, prefix caching on — the default.</p>
+
+<h2>What an agent actually sends</h2>
+<p>Every agent framework works the same way. There is a system prompt with the tool definitions. The user asks something. The model calls a tool. The tool returns a few hundred tokens of JSON. The model answers. The user asks the next thing — and the entire conversation so far, tool results included, is sent again as the prompt.</p>
+<p>So the prompt at turn ten is the prompt at turn nine, plus a tool result and a question on the end. The first 90% of it is byte-identical to something the server computed seconds earlier.</p>
+<p>That is exactly the case <a href="../part5/">Part 5</a> was about. Hash each full block of the prompt, keep finished blocks around with a reference count, and a new request skips prefill for every block it matches. For an agent, "every block it matches" is almost the whole conversation. Prefix caching is not a micro-optimisation here; it is the difference between a cost that grows with the conversation and one that does not.</p>
+<p>With one condition, from Part 5: <strong>the hash walk stops at the first miss.</strong> Blocks are matched left to right, and the first one that differs ends the walk — everything after it is recomputed, whether or not it would have matched. So what matters is not how much of the prompt is shared, but whether the shared part starts at the very first token.</p>
+
+<h2>What is actually in the cache</h2>
+<p>Worth being precise here, because the obvious mental model is wrong in an interesting way. The engine does not cache "prompts". It caches <em>blocks of tokens</em>, and it does not care where a token came from — one the user sent and one the model produced are the same thing to the block pool. When the model decodes a tool call, decode writes a KV entry for every token it generates, into the same pool, hashed the same way.</p>
+<p>So at the next turn, the model's own previous output is a cache hit too:</p>
+
+<figure>
+<svg viewBox="0 0 680 290" role="img" aria-label="What is cached between two agent turns">
+  <defs><marker id="ar12" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="var(--ink2)" stroke-width="1.4"/></marker></defs>
+  <text x="20" y="30" font-size="12.5" fill="var(--ink2)">prefill computes the prompt · decode writes KV for every token it generates</text>
+  <text x="20" y="71" font-size="13.5" font-weight="600" fill="var(--ink)" dominant-baseline="central">turn 1</text>
+  <rect x="90" y="56" width="150" height="30" rx="4" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="0.8"/>
+  <text x="165" y="71" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink)">system + tools</text>
+  <rect x="240" y="56" width="70" height="30" rx="4" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="0.8"/>
+  <text x="275" y="71" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink)">q1</text>
+  <line x1="316" y1="71" x2="346" y2="71" stroke="var(--ink2)" stroke-width="1.2" marker-end="url(#ar12)"/>
+  <rect x="350" y="56" width="110" height="30" rx="4" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.8"/>
+  <text x="405" y="71" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink)">tool call</text>
+  <text x="470" y="71" font-size="12" fill="var(--ink2)" dominant-baseline="central">the model's output</text>
+  <text x="20" y="128" font-size="12.5" fill="var(--ink2)">turn 2 re-sends all of it, plus what is new</text>
+  <text x="20" y="161" font-size="13.5" font-weight="600" fill="var(--ink)" dominant-baseline="central">turn 2</text>
+  <rect x="90" y="146" width="150" height="30" rx="4" fill="var(--code)" stroke="var(--line)" stroke-width="0.8"/>
+  <text x="165" y="161" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink2)">system + tools</text>
+  <rect x="240" y="146" width="70" height="30" rx="4" fill="var(--code)" stroke="var(--line)" stroke-width="0.8"/>
+  <text x="275" y="161" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink2)">q1</text>
+  <rect x="310" y="146" width="90" height="30" rx="4" fill="var(--code)" stroke="var(--line)" stroke-width="0.8"/>
+  <text x="355" y="161" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink2)">tool call</text>
+  <rect x="400" y="146" width="160" height="30" rx="4" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="0.8"/>
+  <text x="480" y="161" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink)">tool result</text>
+  <rect x="560" y="146" width="80" height="30" rx="4" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="0.8"/>
+  <text x="600" y="161" font-size="12" text-anchor="middle" dominant-baseline="central" fill="var(--ink)">q2</text>
+  <line x1="90" y1="188" x2="400" y2="188" stroke="var(--ink2)" stroke-width="0.5"/>
+  <line x1="90" y1="184" x2="90" y2="192" stroke="var(--ink2)" stroke-width="0.5"/>
+  <line x1="400" y1="184" x2="400" y2="192" stroke="var(--ink2)" stroke-width="0.5"/>
+  <line x1="400" y1="188" x2="640" y2="188" stroke="var(--ink2)" stroke-width="0.5"/>
+  <line x1="640" y1="184" x2="640" y2="192" stroke="var(--ink2)" stroke-width="0.5"/>
+  <text x="245" y="208" font-size="12" text-anchor="middle" fill="var(--ink2)">found in cache — free</text>
+  <text x="520" y="208" font-size="12" text-anchor="middle" fill="var(--ink2)">must be computed — ~500 tokens</text>
+  <rect x="90" y="238" width="14" height="12" rx="2" fill="var(--u2-soft)" stroke="var(--u2)" stroke-width="0.8"/>
+  <text x="112" y="245" font-size="12" fill="var(--ink2)" dominant-baseline="central">prefilled</text>
+  <rect x="190" y="238" width="14" height="12" rx="2" fill="var(--model-soft)" stroke="var(--model)" stroke-width="0.8"/>
+  <text x="212" y="245" font-size="12" fill="var(--ink2)" dominant-baseline="central">generated by decode</text>
+  <rect x="360" y="238" width="14" height="12" rx="2" fill="var(--code)" stroke="var(--line)" stroke-width="0.8"/>
+  <text x="382" y="245" font-size="12" fill="var(--ink2)" dominant-baseline="central">cache hit</text>
+  <rect x="470" y="238" width="14" height="12" rx="2" fill="var(--waste-soft)" stroke="var(--waste)" stroke-width="0.8"/>
+  <text x="492" y="245" font-size="12" fill="var(--ink2)" dominant-baseline="central">new, must compute</text>
+</svg>
+<figcaption>Three spans hit: the system prompt, the original question, and the model's own tool call. Only the tool result and the next question are new — about 500 tokens out of 2,600.</figcaption>
+</figure>
+
+<p>Three things break this, and two of them are bugs you will meet in production.</p>
+<p><strong>Eviction.</strong> A block with zero references goes on the LRU list, still valid, waiting. If other traffic fills the pool between turns, those blocks are evicted and the next turn pays full price. On a busy shared server, a user who steps away mid-conversation comes back to a cold cache and a slow turn.</p>
+<p><strong>Re-serialisation mismatch.</strong> The model emits a tool call as an exact token sequence. The framework parses it into a dict, then re-serialises it into the next prompt — different whitespace, different key order, a different JSON indent. Semantically identical; byte-wise different; therefore a different block hash, therefore a miss, therefore everything after it is recomputed. The cache compares bytes, not meaning. This is the single most common way an agent silently loses its cache without anyone writing a timestamp anywhere.</p>
+<p><strong>Partial blocks.</strong> Only complete blocks are hashed, so the ragged end of any prompt is never a hit. Block size varies by build — the server these runs used carves 64-token blocks, which also means a prompt shorter than 64 tokens can never hit at all.</p>
+<p>And in the timestamp run, every one of those blocks is still sitting in the pool, valid, reference-counted, ready. The walk simply never reaches them, because block one differs. <strong>The cache is not empty. It is unreachable.</strong></p>
+
+<h2>The experiment</h2>
+<p>A simulated agent conversation: a system prompt with five tool definitions (~300 tokens), then ten turns. Each turn appends the user's question, the model's tool call, and a ~400-token JSON tool result, and re-sends the lot. Prompt grows from ~320 tokens to ~4,900.</p>
+<p>Two runs against the same server. They differ by two lines at the top of the system prompt:</p>
+<pre>mode "static"       the system prompt is byte-identical every turn
+
+mode "timestamp"    Current time: 2026-12-15T17:04:11.238Z
+                    Session: 1765817051238461000
+
+                    ...then the same system prompt</pre>
+<p>Nothing else changes — same questions, same tool results, same model, same flags. The whole experiment is those two lines.</p>
+
+<h2>What came out</h2>
+<table>
+<tr><th>turn</th><th>prompt tokens</th><th>TTFT, static</th><th>TTFT, timestamp</th></tr>
+<tr><td>1</td><td>~350</td><td>57 ms</td><td>52 ms</td></tr>
+<tr><td>2</td><td>~850</td><td>78 ms</td><td>120 ms</td></tr>
+<tr><td>4</td><td>~1,850</td><td>75 ms</td><td>235 ms</td></tr>
+<tr><td>6</td><td>~2,900</td><td>108 ms</td><td>396 ms</td></tr>
+<tr><td>8</td><td>~3,900</td><td>101 ms</td><td>526 ms</td></tr>
+<tr><td>10</td><td>~4,900</td><td><strong>122 ms</strong></td><td><strong>709 ms</strong></td></tr>
+<tr><td colspan="2">prefix cache hit rate over the run</td><td><strong>80.1%</strong></td><td><strong>0.0%</strong></td></tr>
+</table>
+
+<h2>Reading it</h2>
+<p><strong>The static run grows sub-linearly: 15× the tokens, 2× the time.</strong> Only the new tail of each prompt is prefilled; the rest is found in the cache by hash. What growth remains is attention over a longer context, not re-prefill. This is what a healthy agent looks like — the conversation gets longer and the user barely notices.</p>
+<p><strong>The timestamp run grows linearly: 12.9× the tokens, 13.6× the time.</strong> Dead straight, and that straightness is the diagnosis. Time proportional to total prompt length means the whole prompt is being computed, every turn, from the first token. The cache is there, full of valid blocks, and never consulted past block one.</p>
+<p><strong>Turn 1 is identical — 52 ms against 57 ms.</strong> This is the cruel part. Nothing is cached on the first turn either way, so the bug is invisible in any test that sends one message. It appears only as a session goes on, and it appears as a gradual slowdown rather than an error.</p>
+<p><strong>Why the healthy number is 80% and not 100%.</strong> Each turn adds about 500 genuinely new tokens — the tool result and the next question — which have never existed and must be computed. Over ten turns that is ~5,000 new tokens out of ~26,000 queried, and 25,955 − 20,800 = 5,155 misses accounts for all of them. So 80% is not a shortfall; it is the ceiling for a conversation with this much new content per turn. The rule: don't compare the hit rate to 100%, compare it to how much of each prompt is actually new.</p>
+
+<div class="key"><p><strong>Two lines of prompt, 5.8× on TTFT by turn ten, and still widening.</strong> The gap grows with conversation length, so the longer a user talks to the agent the worse it gets — which is precisely backwards from what caching should give you.</p></div>
+
+<h2>Why this one is dangerous</h2>
+<p>Most performance bugs announce themselves. This one has every property of a bug that survives for months in production:</p>
+<ul>
+  <li><strong>It passes testing.</strong> Single-turn tests are identical. The evaluation suite, which sends one prompt at a time, shows nothing.</li>
+  <li><strong>The code looks correct.</strong> Putting the current time in a system prompt is a reasonable thing to do — the model needs to know what "today" means. So does a session id for tracing. Neither looks like a performance decision.</li>
+  <li><strong>The symptom is unspecific.</strong> "The agent gets slower in long conversations" sounds like context length, like the model, like the network. It does not sound like string concatenation.</li>
+  <li><strong>The obvious fix doesn't work.</strong> TTFT is high, so somebody proposes a bigger GPU. A GPU twice as fast halves 709 ms to 355 ms — still three times worse than the free fix, and now there's a bill.</li>
+  <li><strong>Nothing in the logs says so.</strong> The counter that would tell you — <code>vllm:prefix_cache_hits_total</code> over <code>vllm:prefix_cache_queries_total</code> — is on <code>/metrics</code>, and almost nobody puts it on a dashboard.</li>
+</ul>
+
+<h2>The pattern, written up</h2>
+<p>This is the form I would hand to a platform team, because a fix without a boundary gets applied in the wrong place:</p>
+<table>
+<tr><th style="width:110px">symptom</th><td>TTFT rises over the course of a conversation while TPOT stays flat. Single-turn latency is normal. <code>prefix_cache_hits_total ÷ prefix_cache_queries_total</code> near zero on a workload that re-sends its history.</td></tr>
+<tr><th>cause</th><td>Something that varies per request sits at the front of the prompt — a timestamp, a session or trace id, a user name, tool definitions serialised in a different order, a turn counter. The block hash walk stops at the first miss, so every block after it is recomputed.</td></tr>
+<tr><th>fix</th><td>Layout, not configuration. Everything byte-identical goes first; everything per-request goes last, after the stable system prompt and before the user's turn. If the model genuinely needs the current time, put it at the end of the prompt or round it to the hour.</td></tr>
+<tr><th>verify</th><td>Hit rate rises to roughly <em>1 − (new tokens per turn ÷ total prompt tokens)</em>. TTFT stops scaling with conversation length and grows sub-linearly instead. Confirm on a multi-turn run, not a single prompt — turn 1 is identical either way and will tell you nothing.</td></tr>
+<tr><th>doesn't apply</th><td>Workloads where each request is independent and shares no prefix (one-shot classification, fresh camera frames). There the hit rate is legitimately near zero and no layout change will help.</td></tr>
+</table>
+
+<h2>What this changes</h2>
+<p><strong>Prompt layout is a performance surface.</strong> In <a href="../part11/">Part 11</a> the same rule showed up in a vision workload: putting the always-identical question before the always-different image, rather than after it, turned part of the prefill into a cache hit. Same mechanism, different modality. Where the shared part sits decides what sharing is worth.</p>
+<p><strong>The hit rate belongs on the dashboard.</strong> Four counters tell you nearly everything about a serving deployment: queue depth, cache occupancy, preemptions, and prefix-cache hit rate. The first three are about capacity. The fourth is about whether your prompts are shaped the way you think they are — and it is the one nobody watches.</p>
+<p><strong>Measure the shape, not the number.</strong> The giveaway here was not that TTFT was high; it was that TTFT was <em>proportional to prompt length</em>. Linear growth means full recompute. Sub-linear means the cache is working. You can diagnose this from a table of ten numbers without touching the server.</p>
+
+<hr>
+
+<div class="next">
+<p><strong>Part 13 — What the tools cost.</strong> The same agent, but with real tool definitions in the OpenAI <code>tools</code> format rather than text, and the question every agent team eventually asks: how much does each additional tool cost per turn, forever, in a conversation that re-sends them all every time?</p>
+<p class="small">Script: <a href="https://github.com/jalaj-mistiai/vlm-inference-serving/blob/main/step12_agent/lab12a_agent_prefix.py">lab12a_agent_prefix.py</a> — one file, standard library only, two modes. Point it at any vLLM server with prefix caching on and run both. <em>An honest caveat:</em> it passes tool calls as text inside user messages rather than using the <code>tools</code> parameter with proper <code>tool_calls</code> and <code>role: "tool"</code> messages, so the exact token counts differ from what a real framework sends. The mechanism is identical — the history still grows, the shared part still sits at the front, the walk still stops at the first miss — but the numbers are from a simplified harness, not from LangChain.</p>
+</div>
+
+</main>
+</body>
+</html>
